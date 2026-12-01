@@ -47,7 +47,6 @@ export {
 
 // Errors
 export { WorkflowBundleError } from './errors';
-export { MODULE_ISOLATION_WARNING_CODE } from './module-isolation-warning';
 
 // Types
 export type {

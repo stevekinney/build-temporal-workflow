@@ -8,6 +8,8 @@ When esbuild bundles your workflows, the synthetic entrypoint uses `require()` t
 
 For example, if your workflow imports a utility library that exports 50 functions but your code only calls 3, tree shaking drops the other 47 (and any code only they reference) from the final bundle.
 
+> [!NOTE] Unused exports of ES modules are no longer removed. Since 0.5.0, every JavaScript and TypeScript module is converted to CommonJS before bundling, so each one becomes a factory the Worker can run again for every workflow execution (see "Module isolation" in the README). A bundler can't drop individual exports from a CommonJS module, so a library that exports 50 functions keeps all 50. This matches the official Webpack bundle, which builds in development mode and doesn't remove unused exports either. Tree shaking still removes code that esbuild can prove unreachable within a module.
+
 ## Why It's Safe
 
 Workflow exports are never removed because the synthetic entrypoint consumes them with `require(workflowsPath)`. From esbuild's perspective, every export is a live reference. Tree shaking operates only on code paths that are provably unreachable from those exports.

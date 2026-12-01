@@ -14,7 +14,7 @@ A drop-in replacement for `@temporalio/worker`'s `bundleWorkflowCode` that swaps
 - [Plugin System](./documentation/plugin-system.md)—Plugin composition, priority, export preservation
 - [TypeScript Integration](./documentation/typescript-integration.md)—Type checking, declaration generation, path alias resolution
 - [Bundle Signing](./documentation/bundle-signing.md)—Ed25519 signing, key generation, verification
-- [Tree Shaking](./documentation/tree-shaking.md)—Dead code elimination for dependencies
+- [Tree Shaking](./documentation/tree-shaking.md)—Dead code elimination within modules
 - [Ignoring Modules](./documentation/ignore-modules.md)—Excluding modules from the bundle
 - [Testing](./documentation/testing.md)—Test bundle mode, mocks, relaxed determinism
 - [SDK Compatibility](./documentation/sdk-compatibility.md)—Version matrix, instrumentation
@@ -38,7 +38,7 @@ The practical impact shows up in three places:
 2. **Development iteration**: Watch mode with esbuild's incremental rebuild is nearly instant. Webpack's watch mode works but carries the same per-build overhead.
 3. **CI pipelines**: Faster bundling means faster deployments. The memory savings also matter in constrained CI environments where you're running multiple jobs on shared runners.
 
-This library is a near drop-in replacement: same function signature, same output shape, same `WorkflowBundle` type. Workers that load its bundles need `reuseV8Context: false`; see [Module isolation](#module-isolation).
+This library is a drop-in replacement: same function signature, same output shape, same `WorkflowBundle` type, and the same per-workflow module isolation (see [Module isolation](#module-isolation)). Swap the import and your Workers keep working.
 
 ## Installation
 
@@ -60,7 +60,7 @@ import { bundleWorkflowCode } from '@temporalio/worker';
 import { bundleWorkflowCode } from 'build-temporal-workflow';
 ```
 
-The API is compatible. Swap the import and create the Worker with `reuseV8Context: false` (see [Module isolation](#module-isolation)):
+The API is compatible, so you can swap the import and keep the rest of your Worker setup:
 
 ```typescript
 import { Worker } from '@temporalio/worker';
@@ -72,7 +72,6 @@ const bundle = await bundleWorkflowCode({
 
 const worker = await Worker.create({
   workflowBundle: bundle,
-  reuseV8Context: false, // See "Module isolation" in the README
   taskQueue: 'my-task-queue',
   // ...
 });
@@ -80,15 +79,15 @@ const worker = await Worker.create({
 
 ## Module isolation
 
-> [!WARNING] Create every Worker that loads one of these bundles with `reuseV8Context: false`.
+By default, a Temporal Worker runs every workflow execution in one reused V8 context (`reuseV8Context`). It still gives each execution fresh module state: the Worker installs a proxy at `globalThis.__webpack_module_cache__`, and modules first loaded while a workflow is activating are cached for that workflow alone. Top-level variables in workflow modules therefore start fresh for every workflow execution, while modules loaded when the bundle first runs, such as the SDK's own internals, are shared.
 
-By default, a Temporal Worker runs every workflow execution in one reused V8 context and gives each execution fresh module state by routing Webpack's module cache through a per-execution proxy. The official Webpack bundle re-runs each workflow module through that cache, so top-level variables start fresh for every workflow execution.
+Webpack gets this for free, because every module in its bundle is a factory required through that cache. esbuild and Bun.build normally hoist ES modules into one shared scope instead, so this library does three things to match Webpack:
 
-esbuild and Bun.build hoist every module into a single scope, so module bodies run once when the bundle loads. Under a reused context, top-level state in workflow modules is shared by every workflow execution on that Worker. A workflow module containing `let counter = 0` whose workflow increments and returns it gives `1`, `2`, `3` across three executions instead of `1`, `1`, `1`. Shared state like that leaks data between workflow executions and can make replay nondeterministic.
+- converts each JavaScript and TypeScript module to CommonJS as it loads, compiling it with its nearest `tsconfig.json`, so the bundler emits it as a lazily required factory
+- serves those modules outside the `file` namespace during the build, because a `"type": "module"` package.json would otherwise make esbuild treat them as ES modules regardless of their syntax
+- replaces the bundler's module helper with one that caches each module in `globalThis.__webpack_module_cache__`, and maps source maps back to the original sources
 
-With `reuseV8Context: false`, the Worker creates a fresh context for each workflow execution, and module state is isolated again. That costs more memory per cached workflow than the reused context does.
-
-Each build emits a one-time process warning with the code `BUILD_TEMPORAL_WORKFLOW_MODULE_ISOLATION` (exported as `MODULE_ISOLATION_WARNING_CODE`). Once your Workers set `reuseV8Context: false`, silence it with `node --disable-warning=BUILD_TEMPORAL_WORKFLOW_MODULE_ISOLATION`.
+A workflow module containing `let counter = 0` whose workflow increments and returns it gives `1`, `1`, `1` across three executions, exactly as the Webpack bundle does, including when executions interleave. Modules that a plugin you add serves without JavaScript or TypeScript contents, such as JSON or text, aren't converted. They're data, so sharing them is harmless.
 
 ## Features
 
@@ -175,7 +174,6 @@ if (warnings?.length) {
 
 const worker = await Worker.create({
   workflowBundle: bundle,
-  reuseV8Context: false, // See "Module isolation" in the README
   taskQueue: 'my-queue',
 });
 ```
@@ -433,7 +431,6 @@ import bundle from './workflows?workflow';
 
 const worker = await Worker.create({
   workflowBundle: bundle,
-  reuseV8Context: false, // See "Module isolation" in the README
   taskQueue: 'my-queue',
 });
 ```
@@ -481,7 +478,6 @@ import bundle from './workflows?workflow';
 
 const worker = await Worker.create({
   workflowBundle: bundle,
-  reuseV8Context: false, // See "Module isolation" in the README
   taskQueue: 'my-queue',
 });
 ```
@@ -646,25 +642,25 @@ bundle-temporal-workflow doctor
 
 ### BundleOptions
 
-| Option                       | Type                                  | Default         | Description                         |
-| ---------------------------- | ------------------------------------- | --------------- | ----------------------------------- |
-| `workflowsPath`              | `string`                              | _required_      | Path to workflows file or directory |
-| `mode`                       | `'development' \| 'production'`       | `'development'` | Build mode                          |
-| `sourceMap`                  | `'inline' \| 'external' \| 'none'`    | `'inline'`      | Source map mode                     |
-| `ignoreModules`              | `string[]`                            | `[]`            | Modules to exclude from bundle      |
-| `workflowInterceptorModules` | `string[]`                            | `[]`            | Interceptor module paths            |
-| `payloadConverterPath`       | `string`                              | -               | Custom payload converter            |
-| `failureConverterPath`       | `string`                              | -               | Custom failure converter            |
-| `logger`                     | `Logger`                              | -               | Logger for build output             |
-| `report`                     | `boolean`                             | `true`          | Include metadata in bundle          |
-| `inputFlavor`                | `'node' \| 'deno' \| 'bun' \| 'auto'` | `'auto'`        | Input flavor                        |
-| `denoConfigPath`             | `string`                              | -               | Path to deno.json                   |
-| `importMapPath`              | `string`                              | -               | Path to import map                  |
-| `tsconfigPath`               | `string \| boolean`                   | -               | Path to tsconfig.json for aliases   |
-| `treeShaking`                | `boolean`                             | `true`          | Eliminate dead code in dependencies |
-| `bundler`                    | `'esbuild' \| 'bun' \| 'auto'`        | `'auto'`        | Bundler backend to use              |
-| `buildOptions`               | `esbuild.BuildOptions`                | -               | Additional esbuild options          |
-| `plugins`                    | `BundlerPlugin[]`                     | `[]`            | Bundler plugins                     |
+| Option                       | Type                                  | Default         | Description                               |
+| ---------------------------- | ------------------------------------- | --------------- | ----------------------------------------- |
+| `workflowsPath`              | `string`                              | _required_      | Path to workflows file or directory       |
+| `mode`                       | `'development' \| 'production'`       | `'development'` | Build mode                                |
+| `sourceMap`                  | `'inline' \| 'external' \| 'none'`    | `'inline'`      | Source map mode                           |
+| `ignoreModules`              | `string[]`                            | `[]`            | Modules to exclude from bundle            |
+| `workflowInterceptorModules` | `string[]`                            | `[]`            | Interceptor module paths                  |
+| `payloadConverterPath`       | `string`                              | -               | Custom payload converter                  |
+| `failureConverterPath`       | `string`                              | -               | Custom failure converter                  |
+| `logger`                     | `Logger`                              | -               | Logger for build output                   |
+| `report`                     | `boolean`                             | `true`          | Include metadata in bundle                |
+| `inputFlavor`                | `'node' \| 'deno' \| 'bun' \| 'auto'` | `'auto'`        | Input flavor                              |
+| `denoConfigPath`             | `string`                              | -               | Path to deno.json                         |
+| `importMapPath`              | `string`                              | -               | Path to import map                        |
+| `tsconfigPath`               | `string \| boolean`                   | -               | Path to tsconfig.json for aliases         |
+| `treeShaking`                | `boolean`                             | `true`          | Eliminate unreachable code within modules |
+| `bundler`                    | `'esbuild' \| 'bun' \| 'auto'`        | `'auto'`        | Bundler backend to use                    |
+| `buildOptions`               | `esbuild.BuildOptions`                | -               | Additional esbuild options                |
+| `plugins`                    | `BundlerPlugin[]`                     | `[]`            | Bundler plugins                           |
 
 ### Enforced esbuild Options
 

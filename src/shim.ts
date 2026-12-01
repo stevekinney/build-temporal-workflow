@@ -4,12 +4,15 @@
  * esbuild produces CJS output with its own module cache. We apply a minimal
  * transformation to:
  * 1. Annotate the bundle with the Temporal SDK version it was built against
- * 2. Redirect the module cache to globalThis.__webpack_module_cache__
+ * 2. Route every module through globalThis.__webpack_module_cache__, so the
+ *    Worker can give each workflow execution fresh module state
  * 3. Expose the bundle exports as globalThis.__TEMPORAL__
  *
  * Every line the shim adds above the esbuild output shifts the generated code
  * down, so source maps are offset by the same number of lines.
  */
+
+import { routeCommonJsThroughModuleCache } from './module-isolation';
 
 /**
  * Options for the shim.
@@ -81,7 +84,9 @@ export function getShimLineOffset(options: ShimOptions = {}): number {
  * @returns The shimmed bundle code
  */
 export function shimEsbuildOutput(code: string, options: ShimOptions = {}): string {
-  const { bundleCode, sourceMapDirective } = extractTrailingSourceMapDirective(code);
+  const { bundleCode: rawBundleCode, sourceMapDirective } =
+    extractTrailingSourceMapDirective(code);
+  const bundleCode = routeCommonJsThroughModuleCache(rawBundleCode);
   const prefix = buildShimPrefix(options);
   const shimmedCode = `${prefix}${bundleCode}\n${SHIM_SUFFIX}`;
 
@@ -103,23 +108,33 @@ export function shimEsbuildOutput(code: string, options: ShimOptions = {}): stri
  * @returns The adjusted source map JSON
  */
 export function shimSourceMap(sourceMapText: string, options: ShimOptions = {}): string {
-  return offsetSourceMapLines(sourceMapText, getShimLineOffset(options));
+  return adjustSourceMap(sourceMapText, getShimLineOffset(options));
 }
 
 /**
- * Prepend `lineOffset` empty generated lines to a source map's mappings.
- * In the VLQ mappings string, each `;` starts a new generated line.
+ * The `file` written into source maps that don't name one. The Worker resolves
+ * `sourceMap.file` when a bundle is passed as `{ code }`, and fails if it's
+ * missing. esbuild leaves it out; Webpack writes it.
  */
-export function offsetSourceMapLines(sourceMapText: string, lineOffset: number): string {
-  if (lineOffset <= 0) {
-    return sourceMapText;
+export const DEFAULT_SOURCE_MAP_FILE = 'workflow-bundle.js';
+
+/**
+ * Prepend `lineOffset` empty generated lines to a source map's mappings, and
+ * set `file` when it's missing. In the VLQ mappings string, each `;` starts a
+ * new generated line.
+ */
+export function adjustSourceMap(sourceMapText: string, lineOffset: number): string {
+  const map = JSON.parse(sourceMapText) as { mappings?: unknown; file?: unknown };
+  let changed = false;
+  if (lineOffset > 0 && typeof map.mappings === 'string') {
+    map.mappings = `${';'.repeat(lineOffset)}${map.mappings}`;
+    changed = true;
   }
-  const map = JSON.parse(sourceMapText) as { mappings?: unknown };
-  if (typeof map.mappings !== 'string') {
-    return sourceMapText;
+  if (typeof map.file !== 'string' || map.file === '') {
+    map.file = DEFAULT_SOURCE_MAP_FILE;
+    changed = true;
   }
-  map.mappings = `${';'.repeat(lineOffset)}${map.mappings}`;
-  return JSON.stringify(map);
+  return changed ? JSON.stringify(map) : sourceMapText;
 }
 
 const INLINE_SOURCE_MAP_DATA =
@@ -133,7 +148,7 @@ function offsetInlineSourceMapDirective(directive: string, lineOffset: number): 
     return directive;
   }
   const json = Buffer.from(match[2], 'base64').toString('utf8');
-  const shifted = offsetSourceMapLines(json, lineOffset);
+  const shifted = adjustSourceMap(json, lineOffset);
   if (shifted === json) {
     return directive;
   }

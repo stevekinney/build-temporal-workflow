@@ -9,15 +9,25 @@ import { existsSync, mkdtempSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import type * as esbuild from 'esbuild';
+import * as esbuild from 'esbuild';
 
 import { createCrossRuntimePlugin, resolveCrossRuntimeConfig } from './cross-runtime';
 import { generateEntrypoint, hashEntrypoint } from './entrypoint';
 import { WorkflowBundleError } from './errors';
 import { createTemporalPlugin } from './esbuild-plugin';
-import { warnAboutModuleIsolation } from './module-isolation-warning';
+import {
+  createCommonJsFallbackPlugin,
+  MODULE_NAMESPACE,
+  restoreBundlePaths,
+  restoreModulePaths,
+  wrapPluginsForModuleIsolation,
+} from './module-isolation';
 import { loadDeterminismPolicy } from './policy';
 import { shimEsbuildOutput, shimSourceMap, validateShimmedOutput } from './shim';
+import {
+  composeConvertedSourceMaps,
+  type ComposeSourceMapOptions,
+} from './source-map-composition';
 import { createTsconfigPathsPlugin } from './tsconfig-paths';
 import type { BundleMetadata, InputFlavor, Logger, WorkflowBundle } from './types';
 import {
@@ -120,19 +130,17 @@ export async function bunBuildBundle(options: {
     options.workflowsPath,
   );
 
-  // Write entrypoint to a temp file since Bun.build doesn't support stdin.
-  // Place it next to the workflowsPath so module resolution works correctly.
+  // Bun.build has no stdin, so the entrypoint is a virtual module served by a
+  // plugin. Its path sits next to workflowsPath so relative imports resolve.
+  // Nothing is written to disk, so parallel builds can't delete each other's
+  // entrypoint, and the name stays deterministic.
   const resolveDir = statSync(options.workflowsPath).isDirectory()
     ? options.workflowsPath
     : dirname(options.workflowsPath);
-  const tempEntrypoint = join(resolveDir, `__temporal_entrypoint_${entryHash}__.js`);
+  const entrypointPath = join(resolveDir, `__temporal_entrypoint_${entryHash}__.js`);
   const tempOutdir = createBuildOutputDirectory();
 
   try {
-    // Write entrypoint
-    const fs = await import('node:fs/promises');
-    await fs.writeFile(tempEntrypoint, entrypointCode, 'utf-8');
-
     // Map source map option
     const sourcemap =
       options.sourceMap === 'none'
@@ -143,7 +151,7 @@ export async function bunBuildBundle(options: {
 
     // Run Bun.build
     const result = await Bun.build({
-      entrypoints: [tempEntrypoint],
+      entrypoints: [entrypointPath],
       outdir: tempOutdir,
       format: 'cjs',
       target: 'browser',
@@ -153,20 +161,18 @@ export async function bunBuildBundle(options: {
       naming: 'workflow-bundle.[ext]',
       // Bun.build supports esbuild-compatible plugin hooks (onResolve/onLoad)
       // Cast is needed because Bun's PluginBuilder type is a subset of esbuild's PluginBuild
-      plugins: [
-        crossRuntimePlugin as unknown as import('bun').BunPlugin,
-        ...(options.tsconfigPath
-          ? [
-              createTsconfigPathsPlugin({
-                tsconfigPath: options.tsconfigPath,
-              }) as unknown as import('bun').BunPlugin,
-            ]
-          : []),
-        temporalPlugin as unknown as import('bun').BunPlugin,
-        ...(options.buildOptions?.plugins ?? []).map(
-          (p) => p as unknown as import('bun').BunPlugin,
-        ),
-      ],
+      plugins: createBunPlugins(
+        [
+          createVirtualEntrypointPlugin(entrypointPath, entrypointCode, resolveDir),
+          crossRuntimePlugin,
+          ...(options.tsconfigPath
+            ? [createTsconfigPathsPlugin({ tsconfigPath: options.tsconfigPath })]
+            : []),
+          temporalPlugin,
+          ...(options.buildOptions?.plugins ?? []),
+        ],
+        options.tsconfigPath,
+      ),
     });
 
     // Check for build errors
@@ -226,10 +232,24 @@ export async function bunBuildBundle(options: {
       return processOutput(code, undefined, entryHash, options, startTime);
     }
 
-    const bundleCode = await Bun.file(bundleOutputPath).text();
+    // Bun.build ignores the inline source maps of converted modules, so compose
+    // them into the bundle map here. Sources come out relative to the working
+    // directory, as they do with esbuild.
+    const compositionOptions = {
+      bundleSourcesDirectory: tempOutdir,
+      innerSourcesDirectory: process.cwd(),
+      outputDirectory: process.cwd(),
+    };
+    const bundleCode = composeInlineSourceMap(
+      await Bun.file(bundleOutputPath).text(),
+      compositionOptions,
+    );
     let sourceMapText: string | undefined;
     if (options.sourceMap === 'external' && existsSync(mapOutputPath)) {
-      sourceMapText = await Bun.file(mapOutputPath).text();
+      sourceMapText = composeConvertedSourceMaps(
+        await Bun.file(mapOutputPath).text(),
+        compositionOptions,
+      );
     }
 
     // Collect warnings
@@ -253,15 +273,13 @@ export async function bunBuildBundle(options: {
     if (error instanceof WorkflowBundleError) {
       throw error;
     }
-    const message = error instanceof Error ? error.message : String(error);
     throw new WorkflowBundleError('BUILD_FAILED', {
-      details: message,
+      details: describeBuildError(error),
     });
   } finally {
     // Clean up temp files
     try {
       const fs = await import('node:fs/promises');
-      await fs.rm(tempEntrypoint, { force: true });
       await fs.rm(tempOutdir, { recursive: true, force: true });
     } catch {
       // Ignore cleanup errors
@@ -286,9 +304,11 @@ function processOutput(
   warnings: string[] = [],
 ): WorkflowBundle {
   // Apply shim
-  warnAboutModuleIsolation();
   const shimOptions = { sdkVersion: getTemporalWorkerVersion() };
-  const shimmedCode = shimEsbuildOutput(code, shimOptions);
+  const shimmedCode = shimEsbuildOutput(
+    restoreBundlePaths(code, process.cwd()),
+    shimOptions,
+  );
 
   // Validate shimmed output
   const shimValidation = validateShimmedOutput(shimmedCode);
@@ -320,7 +340,9 @@ function processOutput(
 
   return {
     code: shimmedCode,
-    sourceMap: sourceMapText ? shimSourceMap(sourceMapText, shimOptions) : undefined,
+    sourceMap: sourceMapText
+      ? shimSourceMap(restoreModulePaths(sourceMapText, process.cwd()), shimOptions)
+      : undefined,
     metadata,
   };
 }
@@ -335,4 +357,89 @@ function processOutput(
  */
 export function createBuildOutputDirectory(): string {
   return mkdtempSync(join(tmpdir(), 'temporal-bun-out-'));
+}
+
+/**
+ * Wrap the bundle's plugins for per-workflow module isolation under Bun.build.
+ *
+ * Every plugin's `onLoad` output is converted to CommonJS, and a final plugin
+ * converts source files nobody else loaded. Bun.build accepts esbuild-style
+ * plugins; the cast is needed because Bun's PluginBuilder type is a subset of
+ * esbuild's PluginBuild.
+ */
+function createBunPlugins(
+  plugins: esbuild.Plugin[],
+  tsconfigPath: string | undefined,
+): import('bun').BunPlugin[] {
+  const isolationOptions = { esbuild, tsconfig: tsconfigPath };
+  return [
+    ...wrapPluginsForModuleIsolation(plugins, isolationOptions),
+    createCommonJsFallbackPlugin({ ...isolationOptions, namespace: 'file' }),
+  ].map((plugin) => plugin as unknown as import('bun').BunPlugin);
+}
+
+const TRAILING_INLINE_SOURCE_MAP =
+  /(\/\/# sourceMappingURL=data:application\/json[^,]*;base64,)([A-Za-z0-9+/=]+)(\s*)$/;
+
+/**
+ * Compose the trailing inline source map of a Bun.build bundle with the maps of
+ * its converted modules.
+ */
+function composeInlineSourceMap(code: string, options: ComposeSourceMapOptions): string {
+  const match = code.match(TRAILING_INLINE_SOURCE_MAP);
+  if (!match?.[1] || !match[2] || match.index === undefined) {
+    return code;
+  }
+  const json = Buffer.from(match[2], 'base64').toString('utf8');
+  const composed = composeConvertedSourceMaps(json, options);
+  return `${code.slice(0, match.index)}${match[1]}${Buffer.from(composed, 'utf8').toString('base64')}${match[3] ?? ''}`;
+}
+
+/**
+ * Describe a Bun.build failure. Bun throws an AggregateError whose message is
+ * only "Bundle failed"; the useful messages are in its `errors`.
+ */
+function describeBuildError(error: unknown): string {
+  if (error instanceof AggregateError && error.errors.length > 0) {
+    return error.errors
+      .map((inner: unknown) => {
+        const message = inner instanceof Error ? inner.message : String(inner);
+        const position = (
+          inner as {
+            position?: { file?: string; line?: number; lineText?: string } | null;
+          }
+        ).position;
+        return position?.file
+          ? `${message}\n  at ${position.file}:${position.line ?? 0}${position.lineText ? `\n  ${position.lineText.trim()}` : ''}`
+          : message;
+      })
+      .join('\n');
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Serve the synthetic entrypoint as a virtual module, so no file is written
+ * next to the user's workflows.
+ */
+function createVirtualEntrypointPlugin(
+  entrypointPath: string,
+  entrypointCode: string,
+  resolveDir: string,
+): esbuild.Plugin {
+  return {
+    name: 'temporal-virtual-entrypoint',
+    setup(build) {
+      build.onResolve({ filter: /__temporal_entrypoint_[0-9a-f]+__\.js$/ }, (args) =>
+        args.path === entrypointPath
+          ? { path: entrypointPath, namespace: MODULE_NAMESPACE }
+          : undefined,
+      );
+      build.onLoad({ filter: /.*/, namespace: MODULE_NAMESPACE }, (args) =>
+        args.path === entrypointPath
+          ? { contents: entrypointCode, loader: 'js', resolveDir }
+          : undefined,
+      );
+    },
+  };
 }

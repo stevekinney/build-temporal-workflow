@@ -1,6 +1,6 @@
 {
   "name": "build-temporal-workflow",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/stevekinney/build-temporal-workflow"
@@ -75,10 +75,11 @@
     "prepack": "bun run clean && bun run build",
     "prepare": "husky",
     "prepublishOnly": "bun run clean && bun run build",
+    "samples:prepare": "bun run scripts/test-samples.ts prepare",
     "start": "bun run src/index.ts",
     "test": "bun test",
     "test:coverage": "bun test --coverage",
-    "test:samples": "bun test test/samples-compatibility.test.ts --timeout 300000",
+    "test:samples": "bun test ./test/samples-compatibility.test.ts --timeout 300000",
     "typecheck": "tsc --noEmit",
     "validate": "bun run lint && bun run typecheck && bun run test"
   },
@@ -99,6 +100,9 @@
     ]
   },
   "dependencies": {
+    "@jridgewell/gen-mapping": "^0.3.13",
+    "@jridgewell/trace-mapping": "^0.3.31",
+    "es-module-lexer": "^1.7.0",
     "esbuild": "^0.27.2",
     "smol-toml": "^1.4.0",
     "yaml": "^2.4.0"

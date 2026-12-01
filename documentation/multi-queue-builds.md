@@ -170,7 +170,6 @@ const workers = await Promise.all(
   Array.from(bundles.entries()).map(([queueName, bundle]) =>
     Worker.create({
       workflowBundle: bundle,
-      reuseV8Context: false, // See "Module isolation" in the README
       taskQueue: queueName,
       activities: require(`./activities/${queueName}`),
     }),
@@ -213,7 +212,6 @@ const handle = watchTemporalCode({
         queueName,
         await Worker.create({
           workflowBundle: bundle,
-          reuseV8Context: false, // See "Module isolation" in the README
           taskQueue: queueName,
         }),
       );

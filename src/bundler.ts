@@ -16,7 +16,14 @@ import { findAllDependencyChains, formatDependencyChain } from './dependency-cha
 import { generateEntrypoint, hashEntrypoint } from './entrypoint';
 import { WorkflowBundleError } from './errors';
 import { createTemporalPlugin } from './esbuild-plugin';
-import { warnAboutModuleIsolation } from './module-isolation-warning';
+import {
+  createCommonJsFallbackPlugin,
+  createModuleNamespacePlugin,
+  restoreBundlePaths,
+  restoreMetafilePaths,
+  restoreModulePaths,
+  wrapPluginsForModuleIsolation,
+} from './module-isolation';
 import { loadDeterminismPolicy } from './policy';
 import { shimEsbuildOutput, shimSourceMap } from './shim';
 import { createTsconfigPathsPlugin, findTsconfig } from './tsconfig-paths';
@@ -353,14 +360,7 @@ export class WorkflowCodeBundler {
 
         // Plugins: cross-runtime first (for import map resolution),
         // then tsconfig paths, then temporal
-        plugins: [
-          crossRuntimePlugin,
-          ...(this.tsconfigPath
-            ? [createTsconfigPathsPlugin({ tsconfigPath: this.tsconfigPath })]
-            : []),
-          temporalPlugin,
-          ...(this.buildOptions?.plugins ?? []),
-        ],
+        plugins: this.createPlugins(crossRuntimePlugin, temporalPlugin),
       });
     } catch (error) {
       // Re-throw WorkflowBundleError directly
@@ -397,7 +397,7 @@ export class WorkflowCodeBundler {
       let dependencyChain: string[] | undefined;
       if (result.metafile) {
         const chains = findAllDependencyChains(
-          result.metafile,
+          restoreMetafilePaths(result.metafile, this.workingDirectory()),
           pluginState.foundProblematicModules,
         );
 
@@ -461,9 +461,11 @@ export class WorkflowCodeBundler {
     // Apply shim to the output
     // Hash the actual bundle content to prevent module cache collisions
     // when workflow code changes but entrypoint config stays the same
-    warnAboutModuleIsolation();
     const shimOptions = { sdkVersion: getTemporalWorkerVersion() };
-    const shimmedCode = shimEsbuildOutput(bundleFile.text, shimOptions);
+    const shimmedCode = shimEsbuildOutput(
+      restoreBundlePaths(bundleFile.text, this.workingDirectory()),
+      shimOptions,
+    );
 
     const buildTime = Date.now() - startTime;
     const sizeKB = (shimmedCode.length / 1024).toFixed(1);
@@ -489,9 +491,56 @@ export class WorkflowCodeBundler {
 
     return {
       code: shimmedCode,
-      sourceMap: mapFile ? shimSourceMap(mapFile.text, shimOptions) : undefined,
+      sourceMap: mapFile
+        ? shimSourceMap(
+            restoreModulePaths(mapFile.text, this.workingDirectory()),
+            shimOptions,
+          )
+        : undefined,
       metadata,
     };
+  }
+
+  /**
+   * The directory esbuild writes ordinary file paths relative to.
+   */
+  private workingDirectory(): string {
+    return this.buildOptions?.absWorkingDir ?? process.cwd();
+  }
+
+  /**
+   * Assemble the esbuild plugins for a bundle.
+   *
+   * Cross-runtime resolution runs first (for import maps), then tsconfig
+   * paths, then the Temporal plugin, then user plugins. Every plugin's
+   * `onLoad` output is converted to CommonJS, and a final fallback converts
+   * source files nobody else loaded, so each module becomes a lazily required
+   * factory that the Worker can isolate per workflow execution.
+   */
+  private createPlugins(
+    crossRuntimePlugin: esbuild.Plugin,
+    temporalPlugin: esbuild.Plugin,
+  ): esbuild.Plugin[] {
+    const isolationOptions = {
+      esbuild,
+      tsconfig: this.tsconfigPath,
+    };
+    return [
+      createModuleNamespacePlugin(),
+      ...wrapPluginsForModuleIsolation(
+        [
+          crossRuntimePlugin,
+          ...(this.tsconfigPath
+            ? [createTsconfigPathsPlugin({ tsconfigPath: this.tsconfigPath })]
+            : []),
+          temporalPlugin,
+          ...(this.buildOptions?.plugins ?? []),
+        ],
+        isolationOptions,
+      ),
+      createCommonJsFallbackPlugin(isolationOptions),
+      createCommonJsFallbackPlugin({ ...isolationOptions, namespace: 'file' }),
+    ];
   }
 
   /**
@@ -574,14 +623,7 @@ export class WorkflowCodeBundler {
 
       // Plugins: cross-runtime first (for import map resolution),
       // then tsconfig paths, then temporal
-      plugins: [
-        crossRuntimePlugin,
-        ...(this.tsconfigPath
-          ? [createTsconfigPathsPlugin({ tsconfigPath: this.tsconfigPath })]
-          : []),
-        temporalPlugin,
-        ...(this.buildOptions?.plugins ?? []),
-      ],
+      plugins: this.createPlugins(crossRuntimePlugin, temporalPlugin),
     };
   }
 
@@ -797,9 +839,11 @@ export class WorkflowCodeBundler {
     }
 
     // Apply shim to the output
-    warnAboutModuleIsolation();
     const shimOptions = { sdkVersion: getTemporalWorkerVersion() };
-    const shimmedCode = shimEsbuildOutput(bundleFile.text, shimOptions);
+    const shimmedCode = shimEsbuildOutput(
+      restoreBundlePaths(bundleFile.text, this.workingDirectory()),
+      shimOptions,
+    );
 
     // Build metadata
     const metadata: BundleMetadata | undefined = this.report
@@ -816,7 +860,12 @@ export class WorkflowCodeBundler {
 
     return {
       code: shimmedCode,
-      sourceMap: mapFile ? shimSourceMap(mapFile.text, shimOptions) : undefined,
+      sourceMap: mapFile
+        ? shimSourceMap(
+            restoreModulePaths(mapFile.text, this.workingDirectory()),
+            shimOptions,
+          )
+        : undefined,
       metadata,
     };
   }

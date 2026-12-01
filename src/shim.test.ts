@@ -67,12 +67,28 @@ describe('shim', () => {
 `;
 
       const shimmed = shimEsbuildOutput(code);
-      const trimmed = shimmed.trimEnd();
-      const directive = `//# sourceMappingURL=data:application/json;base64,${mapBase64}`;
+      const lastLine = shimmed.trimEnd().split('\n').at(-1) ?? '';
 
-      expect(trimmed.endsWith(directive)).toBe(true);
+      expect(lastLine).toStartWith('//# sourceMappingURL=data:application/json;base64,');
       expect(() => parseInlineSourceMapLikeTemporal(shimmed)).not.toThrow();
-      expect(parseInlineSourceMapLikeTemporal(shimmed)).toEqual({ version: 3 });
+      expect(parseInlineSourceMapLikeTemporal(shimmed)).toEqual({
+        version: 3,
+        file: 'workflow-bundle.js',
+      });
+    });
+
+    it('names the bundle file in source maps that lack one', () => {
+      // The Worker resolves `sourceMap.file` when a bundle is passed as `{ code }`.
+      const map = Buffer.from(JSON.stringify({ version: 3, mappings: '' })).toString(
+        'base64',
+      );
+      const shimmed = shimEsbuildOutput(
+        `module.exports = {};\n//# sourceMappingURL=data:application/json;base64,${map}\n`,
+      );
+
+      expect(parseInlineSourceMapLikeTemporal(shimmed)).toMatchObject({
+        file: 'workflow-bundle.js',
+      });
     });
 
     it('writes the SDK version annotation on line one in the format the Worker parses', () => {

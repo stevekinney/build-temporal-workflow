@@ -5,23 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.1] - 2026-12-01
+## [0.5.0] - 2026-12-01
 
 ### Fixed
 
+- Workflow executions no longer share module-level state. Under the Worker's default `reuseV8Context`, top-level variables in workflow modules (and in the modules they import) were shared by every workflow execution on the Worker, so a module with `let counter = 0` returned `1`, `2`, `3` across three executions instead of `1`, `1`, `1`. Every JavaScript and TypeScript module is now converted to CommonJS as it loads and emitted as a factory cached in the Worker's per-workflow module cache, matching the official Webpack bundle. This holds in packages with `"type": "module"` and when executions interleave. See "Module isolation" in the README.
 - Bundles build again with `@temporalio/workflow` 1.25.0 and later. The synthetic entrypoint required `@temporalio/workflow/lib/worker-interface.js` and `lib/global-overrides.js`, which the SDK's new `exports` map resolves to `….js.js`. The specifiers now omit the extension, which resolves on both old and new SDK versions.
 - Bundles now start with the `/* @temporalio/workflow-bundle {"sdkVersion":"…"} */` annotation that recent Workers require, carrying the installed `@temporalio/worker` version.
+- Bundles passed to a Worker in memory (`workflowBundle: { code }`) load on recent SDK versions. The Worker resolves the inline source map's `file`, which esbuild leaves out; source maps now name `workflow-bundle.js` when they lack a `file`.
 - Source maps now account for the lines the shim adds above the esbuild output. Previously every mapping pointed several lines too high, so stack traces resolved to the wrong source lines. Inline and external source maps are both shifted.
+- Bun.build source maps point at the original sources, relative to the working directory. Previously their `sources` were relative to a temporary output directory.
 - Parallel builds with the Bun.build backend no longer interfere with each other. Each build used a `temporal-bun-out-<timestamp>` output directory, so builds that started in the same millisecond shared one, and the first to finish deleted the other's output (seen as an `ENOENT` from `preloadBundles`). Each build now gets its own directory from `mkdtemp`.
-
-### Added
-
-- A one-time process warning, `BUILD_TEMPORAL_WORKFLOW_MODULE_ISOLATION`, and a "Module isolation" README section. Bundles from this package don't isolate module-level state between workflow executions when the Worker reuses its V8 context, which is the default, so Workers must set `reuseV8Context: false`. Every documentation example now does.
-- `MODULE_ISOLATION_WARNING_CODE` export.
+- The Bun.build backend no longer writes a temporary `__temporal_entrypoint_<hash>__.js` file next to your workflows. Parallel builds of the same workflows shared that file, and the first to finish deleted it. The entrypoint is now a virtual module.
+- Bun.build failures report Bun's underlying error messages and locations instead of only "Bundle failed".
 
 ### Changed
 
+- Unused exports of ES modules are no longer tree-shaken, because every module is now a CommonJS factory. This matches the official Webpack bundle's default development mode. See "Tree Shaking" in the documentation.
+- `bun test` runs the unit tests in `src` only. The samples compatibility suite is slow and network-bound; run it with `bun run samples:prepare` followed by `bun run test:samples`. Preparation records each sample's install in a marker file, so an interrupted install is redone rather than mistaken for a finished one.
+- The release workflow runs formatting, lint, typecheck, unit tests, and the samples suite before publishing.
 - Development dependencies now test against `@temporalio/*` 1.27.
+- New dependencies: `es-module-lexer` (to detect ES module syntax) and `@jridgewell/trace-mapping` and `@jridgewell/gen-mapping` (to compose Bun.build source maps).
 
 ## [0.4.0] - 2026-02-16
 
