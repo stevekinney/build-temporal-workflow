@@ -2,7 +2,7 @@
 
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-A drop-in replacement for `@temporalio/worker`'s `bundleWorkflowCode` that swaps Webpack for esbuild (or Bun.build). Same API, same output, 9-11x faster builds, 94% less memory. Includes multi-queue orchestration, bundle size analysis, determinism checking with source-mapped violations, workflow export validation, Ed25519 bundle signing, CI/CD integration, and a plugin system.
+A drop-in replacement for `@temporalio/worker`'s `bundleWorkflowCode` that swaps Webpack for esbuild (or Bun.build). Same API, same output, 6–8x faster builds with esbuild (17–30x with Bun.build), 84–93% less memory. Includes multi-queue orchestration, bundle size analysis, determinism checking with source-mapped violations, workflow export validation, Ed25519 bundle signing, CI/CD integration, and a plugin system.
 
 ## Documentation
 
@@ -34,7 +34,7 @@ That's it. There's no code splitting, no asset pipeline, no HMR, no loader ecosy
 
 The practical impact shows up in three places:
 
-1. **Test suites**: If your tests create Workers (and they should—integration tests catch real bugs), each test pays the bundling cost. A suite with 20 Worker-creating tests goes from ~10s of bundling overhead to ~1s with esbuild, or ~0.6s with Bun.build. Add the in-memory cache and the second through twentieth tests pay ~0ms.
+1. **Test suites**: If your tests create Workers (and they should—integration tests catch real bugs), each test pays the bundling cost. A suite with 20 Worker-creating tests goes from ~9s of bundling overhead to under 2s with esbuild, or about 0.5s with Bun.build. Add the in-memory cache and the second through twentieth tests pay ~0ms.
 2. **Development iteration**: Watch mode with esbuild's incremental rebuild is nearly instant. Webpack's watch mode works but carries the same per-build overhead.
 3. **CI pipelines**: Faster bundling means faster deployments. The memory savings also matter in constrained CI environments where you're running multiple jobs on shared runners.
 
@@ -360,25 +360,27 @@ console.log(diff.changed); // Modified workflows
 
 ## Performance
 
-Measured on Apple M1 Max, Node v24.3.0, Bun 1.3.2. The `@temporalio/worker` column is the baseline (Webpack). All times are mean with 95% confidence intervals. 10 runs, 3 warmup, outliers filtered.
+Measured with version 0.5.0 on a Fly.io Sprite (8-core AMD EPYC, 16 GB, Linux x64), Node v24.22.1, Bun 1.4.4, and `@temporalio/*` 1.27.0. The `@temporalio/worker` column is the baseline (Webpack). All times are means with 95% confidence intervals. 10 runs, 3 warmup, outliers filtered.
 
 ### Build Time
 
-| Fixture              | @temporalio/worker |       esbuild (Node) |      Bun.build (Bun) |
-| -------------------- | -----------------: | -------------------: | -------------------: |
-| Small (~5 modules)   |       543ms ± 41ms |  59ms ± 7ms (**9x**) | 29ms ± 5ms (**19x**) |
-| Medium (~20 modules) |       499ms ± 12ms | 49ms ± 8ms (**10x**) | 25ms ± 5ms (**20x**) |
-| Large (~50+ modules) |       537ms ± 31ms |  57ms ± 8ms (**9x**) | 30ms ± 4ms (**18x**) |
-| Heavy dependencies   |      630ms ± 105ms | 55ms ± 5ms (**11x**) | 32ms ± 2ms (**20x**) |
+| Fixture              | @temporalio/worker |        esbuild (Node) |      Bun.build (Bun) |
+| -------------------- | -----------------: | --------------------: | -------------------: |
+| Small (~5 modules)   |       455ms ± 33ms | 58ms ± 3ms (**7.9x**) | 15ms ± 1ms (**30x**) |
+| Medium (~20 modules) |        451ms ± 5ms | 70ms ± 4ms (**6.5x**) | 23ms ± 1ms (**20x**) |
+| Large (~50+ modules) |       525ms ± 10ms | 90ms ± 7ms (**5.9x**) | 31ms ± 2ms (**17x**) |
+| Heavy dependencies   |       411ms ± 11ms | 56ms ± 3ms (**7.3x**) | 14ms ± 1ms (**28x**) |
+
+Version 0.5.0 made bundles isolate module state per workflow execution (see [Module isolation](#module-isolation)). That costs time per module in your project: on the same machine, 0.4.1 built these fixtures in 36–38ms with esbuild and 11–13ms with Bun.build.
 
 ### Memory Usage (Peak Heap)
 
 | Fixture              | @temporalio/worker | esbuild (Node) |      Savings |
 | -------------------- | -----------------: | -------------: | -----------: |
-| Small (~5 modules)   |           52.25 MB |        3.03 MB | **94% less** |
-| Medium (~20 modules) |           51.71 MB |        3.08 MB | **94% less** |
-| Large (~50+ modules) |           54.02 MB |        3.49 MB | **94% less** |
-| Heavy dependencies   |           52.04 MB |        2.82 MB | **95% less** |
+| Small (~5 modules)   |           71.87 MB |        5.49 MB | **92% less** |
+| Medium (~20 modules) |           56.46 MB |        6.06 MB | **89% less** |
+| Large (~50+ modules) |           50.13 MB |        7.91 MB | **84% less** |
+| Heavy dependencies   |           70.68 MB |        5.16 MB | **93% less** |
 
 To use the Bun bundler backend:
 

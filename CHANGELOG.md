@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The release workflow runs formatting, lint, typecheck, unit tests, and the samples suite before publishing.
 - Development dependencies now test against `@temporalio/*` 1.27.
 - With the esbuild backend, a relative import from an ordinary package into a `"type": "module"` package fails the build with an explanation, because that module's state can't be isolated. Import it by package name instead.
-- Builds do a little more work for isolation: converting ES modules, and with Bun.build, composing source maps. On a small workflow, a warm build takes roughly 15–20 ms longer than 0.4.1.
+- Builds do more work for isolation: converting ES modules, and with Bun.build, composing source maps. The cost grows with the number of modules in your project. On the benchmark fixtures, esbuild builds take 56–90ms instead of 36–38ms and Bun.build builds 14–31ms instead of 11–13ms. That's still 6–8x faster than the official Webpack bundler with esbuild and 17–30x with Bun.build. The README's performance tables are re-measured for 0.5.0.
 - New dependencies: `es-module-lexer` (to detect ES module syntax), `@jridgewell/trace-mapping` and `@jridgewell/sourcemap-codec` (to compose Bun.build source maps and map error locations), and `prose-writer` (to build error messages).
 
 ## [0.4.0] - 2026-02-16
