@@ -17,7 +17,10 @@ import { WorkflowBundleError } from './errors';
 import { createTemporalPlugin } from './esbuild-plugin';
 import {
   createCommonJsFallbackPlugin,
+  describeBuildMessages,
   MODULE_NAMESPACE,
+  type ModuleIsolationOptions,
+  remapBuildMessages,
   restoreBundlePaths,
   restoreModulePaths,
   wrapPluginsForModuleIsolation,
@@ -139,6 +142,12 @@ export async function bunBuildBundle(options: {
     : dirname(options.workflowsPath);
   const entrypointPath = join(resolveDir, `__temporal_entrypoint_${entryHash}__.js`);
   const tempOutdir = createBuildOutputDirectory();
+  // Shared by the plugins and the error report, which maps error locations
+  // in converted modules back to their original sources.
+  const isolationOptions: ModuleIsolationOptions = {
+    esbuild,
+    tsconfig: options.tsconfigPath,
+  };
 
   try {
     // Map source map option
@@ -171,7 +180,7 @@ export async function bunBuildBundle(options: {
           temporalPlugin,
           ...(options.buildOptions?.plugins ?? []),
         ],
-        options.tsconfigPath,
+        isolationOptions,
       ),
     });
 
@@ -274,7 +283,7 @@ export async function bunBuildBundle(options: {
       throw error;
     }
     throw new WorkflowBundleError('BUILD_FAILED', {
-      details: describeBuildError(error),
+      details: describeBuildError(error, isolationOptions),
     });
   } finally {
     // Clean up temp files
@@ -369,9 +378,8 @@ export function createBuildOutputDirectory(): string {
  */
 function createBunPlugins(
   plugins: esbuild.Plugin[],
-  tsconfigPath: string | undefined,
+  isolationOptions: ModuleIsolationOptions,
 ): import('bun').BunPlugin[] {
-  const isolationOptions = { esbuild, tsconfig: tsconfigPath };
   return [
     ...wrapPluginsForModuleIsolation(plugins, isolationOptions),
     createCommonJsFallbackPlugin({ ...isolationOptions, namespace: 'file' }),
@@ -397,25 +405,50 @@ function composeInlineSourceMap(code: string, options: ComposeSourceMapOptions):
 
 /**
  * Describe a Bun.build failure. Bun throws an AggregateError whose message is
- * only "Bundle failed"; the useful messages are in its `errors`.
+ * only "Bundle failed"; the useful messages are in its `errors`. Their
+ * locations point into converted modules, so they're mapped back to the
+ * original sources and reported the way the esbuild backend reports them.
  */
-function describeBuildError(error: unknown): string {
-  if (error instanceof AggregateError && error.errors.length > 0) {
-    return error.errors
-      .map((inner: unknown) => {
-        const message = inner instanceof Error ? inner.message : String(inner);
-        const position = (
-          inner as {
-            position?: { file?: string; line?: number; lineText?: string } | null;
-          }
-        ).position;
-        return position?.file
-          ? `${message}\n  at ${position.file}:${position.line ?? 0}${position.lineText ? `\n  ${position.lineText.trim()}` : ''}`
-          : message;
-      })
-      .join('\n');
+function describeBuildError(
+  error: unknown,
+  isolationOptions: ModuleIsolationOptions,
+): string {
+  if (!(error instanceof AggregateError) || error.errors.length === 0) {
+    return error instanceof Error ? error.message : String(error);
   }
-  return error instanceof Error ? error.message : String(error);
+
+  const messages = (error.errors as unknown[]).map((inner): esbuild.Message => {
+    const position = (
+      inner as {
+        position?: {
+          file?: string;
+          line?: number;
+          column?: number;
+          lineText?: string;
+        } | null;
+      }
+    ).position;
+    return {
+      id: '',
+      pluginName: '',
+      text: inner instanceof Error ? inner.message : String(inner),
+      location: position?.file
+        ? {
+            file: position.file,
+            namespace: 'file',
+            line: position.line ?? 0,
+            column: position.column ?? 0,
+            length: 0,
+            lineText: position.lineText ?? '',
+            suggestion: '',
+          }
+        : null,
+      notes: [],
+      detail: undefined,
+    };
+  });
+  remapBuildMessages(messages, isolationOptions, process.cwd());
+  return describeBuildMessages(messages);
 }
 
 /**

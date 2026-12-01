@@ -10,14 +10,8 @@
 
 import { relative, resolve } from 'node:path';
 
-import {
-  type EncodedSourceMap,
-  GenMapping,
-  maybeAddMapping,
-  setSourceContent,
-  toEncodedMap,
-} from '@jridgewell/gen-mapping';
-import { eachMapping, originalPositionFor, TraceMap } from '@jridgewell/trace-mapping';
+import { decode, encode, type SourceMapSegment } from '@jridgewell/sourcemap-codec';
+import { originalPositionFor, TraceMap } from '@jridgewell/trace-mapping';
 
 const INLINE_SOURCE_MAP =
   /\/\/# sourceMappingURL=data:application\/json[^,]*;base64,([A-Za-z0-9+/=]+)\s*$/;
@@ -46,7 +40,11 @@ export interface ComposeSourceMapOptions {
 function readInlineSourceMap(
   content: string | null | undefined,
 ): RawSourceMap | undefined {
-  const match = content?.match(INLINE_SOURCE_MAP);
+  // Cheap check first: most sources carry no inline map.
+  if (!content?.includes('sourceMappingURL=data:')) {
+    return undefined;
+  }
+  const match = content.match(INLINE_SOURCE_MAP);
   if (!match?.[1]) {
     return undefined;
   }
@@ -56,6 +54,12 @@ function readInlineSourceMap(
 /**
  * Compose a bundle source map with the inline maps embedded in its
  * `sourcesContent` by module conversion.
+ *
+ * Each conversion covers one file, so every inner map has exactly one source.
+ * That lets composition work on the decoded segments directly: segments from
+ * a converted module are mapped through its inner map, its `sources` entry and
+ * contents are replaced by the original file's, and everything else passes
+ * through untouched.
  *
  * @param bundleMapJson - The bundle's source map JSON
  * @returns The composed source map JSON
@@ -80,104 +84,70 @@ export function composeConvertedSourceMaps(
     return relative(options.outputDirectory, resolve(fromDirectory, source));
   };
 
-  const innerMaps = new Map<number, { trace: TraceMap; raw: RawSourceMap }>();
-  bundleMap.sources.forEach((_, index) => {
-    const raw = readInlineSourceMap(bundleMap.sourcesContent?.[index]);
-    if (raw) {
-      innerMaps.set(index, { trace: new TraceMap(raw as never), raw });
-    }
-  });
+  const sources = [...bundleMap.sources];
+  const sourcesContent = [...(bundleMap.sourcesContent ?? [])];
+  const names = [...bundleMap.names];
+  const nameIndex = new Map(names.map((name, index) => [name, index]));
+  const innerTraces = new Map<number, TraceMap>();
 
-  if (innerMaps.size === 0) {
-    const sources = bundleMap.sources.map((source) =>
-      source === null ? null : rebase(source, options.bundleSourcesDirectory),
-    );
-    return JSON.stringify({ ...bundleMap, sources });
-  }
-
-  const generator = new GenMapping({ file: bundleMap.file ?? null });
-  const outer = new TraceMap(bundleMap as never);
-  // trace-mapping reports each mapping's source in resolved form.
-  const sourceIndexByResolvedName = new Map<string, number>(
-    outer.resolvedSources.map((source, index) => [source, index]),
-  );
-
-  const add = (
-    generated: { line: number; column: number },
-    source: string,
-    original: { line: number; column: number },
-    name: string | null,
-  ): void => {
-    if (name) {
-      maybeAddMapping(generator, { generated, source, original, name });
-    } else {
-      maybeAddMapping(generator, { generated, source, original });
-    }
-  };
-
-  eachMapping(outer, (mapping) => {
-    if (mapping.source === null || mapping.originalLine === null) {
-      return;
-    }
-    const index = sourceIndexByResolvedName.get(mapping.source) ?? -1;
-    const rawSource = bundleMap.sources[index] ?? mapping.source;
-    const inner = innerMaps.get(index);
-    const generated = { line: mapping.generatedLine, column: mapping.generatedColumn };
-
-    if (!inner) {
-      add(
-        generated,
-        rebase(rawSource, options.bundleSourcesDirectory),
-        { line: mapping.originalLine, column: mapping.originalColumn },
-        mapping.name,
-      );
-      return;
-    }
-
-    const original = originalPositionFor(inner.trace, {
-      line: mapping.originalLine,
-      column: mapping.originalColumn,
-    });
-    if (original.source === null || original.line === null) {
-      return;
-    }
-    add(
-      generated,
-      rebase(inner.raw.sources[0] ?? original.source, options.innerSourcesDirectory),
-      { line: original.line, column: original.column },
-      original.name,
-    );
-  });
-
-  // Carry over source contents: original sources from inner maps, the rest as-is.
-  bundleMap.sources.forEach((source, index) => {
+  sources.forEach((source, index) => {
     if (source === null) {
       return;
     }
-    const inner = innerMaps.get(index);
-    if (inner) {
-      inner.raw.sources.forEach((innerSource, innerIndex) => {
-        const content = inner.raw.sourcesContent?.[innerIndex];
-        if (innerSource !== null && content != null) {
-          setSourceContent(
-            generator,
-            rebase(innerSource, options.innerSourcesDirectory),
-            content,
-          );
-        }
-      });
-      return;
-    }
-    const content = bundleMap.sourcesContent?.[index];
-    if (content != null) {
-      setSourceContent(
-        generator,
-        rebase(source, options.bundleSourcesDirectory),
-        content,
-      );
+    const inner = readInlineSourceMap(sourcesContent[index]);
+    if (inner?.sources.length === 1 && inner.sources[0] != null) {
+      innerTraces.set(index, new TraceMap(inner as never));
+      sources[index] = rebase(inner.sources[0], options.innerSourcesDirectory);
+      sourcesContent[index] = inner.sourcesContent?.[0] ?? null;
+    } else {
+      sources[index] = rebase(source, options.bundleSourcesDirectory);
     }
   });
 
-  const composed: EncodedSourceMap = toEncodedMap(generator);
-  return JSON.stringify(composed);
+  if (innerTraces.size === 0) {
+    return JSON.stringify({ ...bundleMap, sources });
+  }
+
+  const decoded = decode(bundleMap.mappings);
+  const composed = decoded.map((line) => {
+    const kept: SourceMapSegment[] = [];
+    for (const segment of line) {
+      if (segment.length === 1) {
+        kept.push(segment);
+        continue;
+      }
+      const trace = innerTraces.get(segment[1]);
+      if (!trace) {
+        kept.push(segment);
+        continue;
+      }
+      const original = originalPositionFor(trace, {
+        line: segment[2] + 1,
+        column: segment[3],
+      });
+      if (original.line === null) {
+        // Code the conversion added (helpers) has no original position.
+        continue;
+      }
+      if (original.name) {
+        let index = nameIndex.get(original.name);
+        if (index === undefined) {
+          index = names.push(original.name) - 1;
+          nameIndex.set(original.name, index);
+        }
+        kept.push([segment[0], segment[1], original.line - 1, original.column, index]);
+      } else {
+        kept.push([segment[0], segment[1], original.line - 1, original.column]);
+      }
+    }
+    return kept;
+  });
+
+  return JSON.stringify({
+    ...bundleMap,
+    sources,
+    sourcesContent,
+    names,
+    mappings: encode(composed),
+  });
 }

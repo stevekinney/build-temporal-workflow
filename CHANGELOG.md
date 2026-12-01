@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parallel builds with the Bun.build backend no longer interfere with each other. Each build used a `temporal-bun-out-<timestamp>` output directory, so builds that started in the same millisecond shared one, and the first to finish deleted the other's output (seen as an `ENOENT` from `preloadBundles`). Each build now gets its own directory from `mkdtemp`.
 - The Bun.build backend no longer writes a temporary `__temporal_entrypoint_<hash>__.js` file next to your workflows. Parallel builds of the same workflows shared that file, and the first to finish deleted it. The entrypoint is now a virtual module.
 - Bun.build failures report Bun's underlying error messages and locations instead of only "Bundle failed".
+- Build errors in converted modules point at the original file, line, and column, with both backends, in builds, context rebuilds, and watch mode.
 
 ### Changed
 
@@ -25,7 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bun test` runs the unit tests in `src` only. The samples compatibility suite is slow and network-bound; run it with `bun run samples:prepare` followed by `bun run test:samples`. Preparation records each sample's install in a marker file, so an interrupted install is redone rather than mistaken for a finished one.
 - The release workflow runs formatting, lint, typecheck, unit tests, and the samples suite before publishing.
 - Development dependencies now test against `@temporalio/*` 1.27.
-- New dependencies: `es-module-lexer` (to detect ES module syntax) and `@jridgewell/trace-mapping` and `@jridgewell/gen-mapping` (to compose Bun.build source maps).
+- With the esbuild backend, a relative import from an ordinary package into a `"type": "module"` package fails the build with an explanation, because that module's state can't be isolated. Import it by package name instead.
+- Builds do a little more work for isolation: converting ES modules, and with Bun.build, composing source maps. On a small workflow, a warm build takes roughly 15–20 ms longer than 0.4.1.
+- New dependencies: `es-module-lexer` (to detect ES module syntax), `@jridgewell/trace-mapping` and `@jridgewell/sourcemap-codec` (to compose Bun.build source maps and map error locations), and `prose-writer` (to build error messages).
 
 ## [0.4.0] - 2026-02-16
 

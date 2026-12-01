@@ -183,3 +183,61 @@ describeBundlerModes('module conversion', (bundler) => {
     expect(bundle.code).toContain('h("div"');
   });
 });
+
+describe('relative imports into an ES module scope', () => {
+  const crossScope = resolve(
+    import.meta.dir,
+    '../test/fixtures/cross-scope/workflows.ts',
+  );
+
+  it('fail loudly with esbuild instead of sharing state', async () => {
+    // eslint-disable-next-line @typescript-eslint/await-thenable -- Bun's expect().rejects returns a Promise
+    await expect(
+      bundleWorkflowCode({ workflowsPath: crossScope, bundler: 'esbuild' }),
+    ).rejects.toThrow();
+    const error = await bundleWorkflowCode({
+      workflowsPath: crossScope,
+      bundler: 'esbuild',
+    }).catch((caught: unknown) => caught as { context?: { details?: string } });
+    expect(
+      String((error as { context?: { details?: string } }).context?.details),
+    ).toContain('Import it by its package name');
+  });
+
+  it('stay isolated with Bun.build, which decides CommonJS from syntax', async () => {
+    const bundle = await bundleWorkflowCode({
+      workflowsPath: crossScope,
+      bundler: 'bun',
+    });
+    const context = createReusableContext();
+    new Script(bundle.code).runInContext(context);
+
+    const results: unknown[] = [];
+    for (let activation = 0; activation < 2; activation++) {
+      context.__TEMPORAL_ACTIVATOR__ = { moduleCache: new Map() };
+      results.push(
+        await context.__TEMPORAL__!.importWorkflows()['crossScopeWorkflow']!(),
+      );
+      context.__TEMPORAL_ACTIVATOR__ = undefined;
+    }
+    expect(results).toEqual([1, 1]);
+  });
+});
+
+describeBundlerModes('build errors in converted modules', (bundler) => {
+  it('point at the original source, not the converted module', async () => {
+    const workflowsPath = resolve(
+      import.meta.dir,
+      '../test/fixtures/missing-import/workflows.ts',
+    );
+    const error = await bundleWorkflowCode({ workflowsPath, bundler }).then(
+      () => undefined,
+      (caught: unknown) => caught as { context?: { details?: string } },
+    );
+
+    const details = String(error?.context?.details);
+    // `'./does-not-exist'` starts at line 4, column 24 of the original file.
+    expect(details).toContain('test/fixtures/missing-import/workflows.ts:4:24');
+    expect(details).not.toContain('temporal-module');
+  });
+});

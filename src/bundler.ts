@@ -19,6 +19,9 @@ import { createTemporalPlugin } from './esbuild-plugin';
 import {
   createCommonJsFallbackPlugin,
   createModuleNamespacePlugin,
+  describeBuildMessages,
+  type ModuleIsolationOptions,
+  remapBuildMessages,
   restoreBundlePaths,
   restoreMetafilePaths,
   restoreModulePaths,
@@ -240,6 +243,7 @@ export class WorkflowCodeBundler {
       resolvedOptions.tsconfigPath,
       resolvedOptions.workflowsPath,
     );
+    this.isolationOptions.tsconfig = this.tsconfigPath;
     this.treeShaking = resolvedOptions.treeShaking !== false;
     this.bundler = resolveBundlerBackend(resolvedOptions.bundler, this.logger);
 
@@ -368,10 +372,12 @@ export class WorkflowCodeBundler {
         throw error;
       }
 
-      const message = error instanceof Error ? error.message : String(error);
-      throw new WorkflowBundleError('BUILD_FAILED', {
-        details: message,
-      });
+      const details = isBuildFailure(error)
+        ? this.remapErrors(error.errors)
+        : error instanceof Error
+          ? error.message
+          : String(error);
+      throw new WorkflowBundleError('BUILD_FAILED', { details });
     }
 
     // Post-build validation: check for dynamic imports
@@ -502,6 +508,26 @@ export class WorkflowCodeBundler {
   }
 
   /**
+   * Module isolation settings, shared by every build from this bundler. They
+   * also hold each build's conversion source maps, which `remapErrors` uses
+   * to point build errors at original sources.
+   */
+  private readonly isolationOptions: ModuleIsolationOptions = {
+    esbuild,
+    tsconfig: undefined,
+    rejectForcedEsModules: true,
+  };
+
+  /**
+   * Point build errors at original sources instead of converted modules, and
+   * describe them the way esbuild does.
+   */
+  private remapErrors(errors: esbuild.Message[]): string {
+    remapBuildMessages(errors, this.isolationOptions, this.workingDirectory());
+    return describeBuildMessages(errors);
+  }
+
+  /**
    * The directory esbuild writes ordinary file paths relative to.
    */
   private workingDirectory(): string {
@@ -521,10 +547,7 @@ export class WorkflowCodeBundler {
     crossRuntimePlugin: esbuild.Plugin,
     temporalPlugin: esbuild.Plugin,
   ): esbuild.Plugin[] {
-    const isolationOptions = {
-      esbuild,
-      tsconfig: this.tsconfigPath,
-    };
+    const isolationOptions = this.isolationOptions;
     return [
       createModuleNamespacePlugin(),
       ...wrapPluginsForModuleIsolation(
@@ -685,7 +708,12 @@ export class WorkflowCodeBundler {
 
     return {
       rebuild: async (): Promise<WorkflowBundle> => {
-        const result = await ctx.rebuild();
+        const result = await ctx.rebuild().catch((error: unknown) => {
+          if (isBuildFailure(error)) {
+            error.message = this.remapErrors(error.errors);
+          }
+          throw error;
+        });
         return this.processBuildResult(result, entryHash);
       },
       dispose: async (): Promise<void> => {
@@ -751,6 +779,13 @@ export class WorkflowCodeBundler {
           setup: (build) => {
             build.onEnd((result) => {
               if (!running) return;
+              if (result.errors.length > 0) {
+                remapBuildMessages(
+                  result.errors,
+                  this.isolationOptions,
+                  this.workingDirectory(),
+                );
+              }
 
               const deliver = () => {
                 try {
@@ -933,4 +968,12 @@ export async function watchWorkflowCode(
 ): Promise<WatchHandle> {
   const bundler = new WorkflowCodeBundler(options);
   return bundler.watch(onChange);
+}
+
+/** Whether a thrown value is an esbuild build failure carrying messages. */
+function isBuildFailure(error: unknown): error is esbuild.BuildFailure {
+  return (
+    error instanceof Error &&
+    Array.isArray((error as Partial<esbuild.BuildFailure>).errors)
+  );
 }

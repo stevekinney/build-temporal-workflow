@@ -25,11 +25,13 @@
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 
+import { originalPositionFor, TraceMap } from '@jridgewell/trace-mapping';
 import { init as initModuleLexer, parse as parseModule } from 'es-module-lexer';
 import type * as esbuild from 'esbuild';
+import { write } from 'prose-writer';
 
 /** The namespace converted source modules live in during a build. */
 export const MODULE_NAMESPACE = 'temporal-module';
@@ -96,6 +98,46 @@ export interface ModuleIsolationOptions {
 
   /** An explicit tsconfig path, when the bundle was given one. */
   tsconfig?: string | undefined;
+
+  /**
+   * Fail when a `file`-namespace module that needs conversion sits in an ES
+   * module scope (`"type": "module"`, `.mjs`, or `.mts`). esbuild would treat
+   * its converted CommonJS as an ES module, so its state would silently be
+   * shared across workflow executions. It's only reachable through a relative
+   * import from an ordinary package into a `"type": "module"` one. Bun.build
+   * decides CommonJS from syntax alone, so it doesn't need this.
+   */
+  rejectForcedEsModules?: boolean;
+}
+
+/** Per-build package scope lookups, keyed by the build's options object. */
+const moduleScopeLookups = new WeakMap<
+  ModuleIsolationOptions,
+  (path: string) => boolean
+>();
+
+function moduleScopeLookupFor(
+  options: ModuleIsolationOptions,
+): (path: string) => boolean {
+  let lookup = moduleScopeLookups.get(options);
+  if (!lookup) {
+    lookup = createModuleScopeLookup();
+    moduleScopeLookups.set(options, lookup);
+  }
+  return lookup;
+}
+
+function forcedEsModuleError(path: string): esbuild.PartialMessage {
+  return {
+    text: write(
+      `${path} is in an ES module scope ("type": "module" or an .mjs/.mts extension),`,
+      'but a relative import from outside that scope reached it,',
+      'so its module state could not be isolated per workflow execution.',
+      'Import it by its package name instead of a relative path.',
+    )
+      .toString()
+      .trimEnd(),
+  };
 }
 
 function loaderForPath(path: string): esbuild.Loader | undefined {
@@ -195,7 +237,20 @@ async function toCommonJsLoadResult(
     return withResolveDir;
   }
 
+  if (
+    options.rejectForcedEsModules &&
+    args.namespace === 'file' &&
+    // esbuild only forces ES module semantics on JavaScript and TypeScript
+    // extensions; data files served as JavaScript (TOML, YAML, text) stay
+    // CommonJS after conversion.
+    SOURCE_FILE_PATTERN.test(args.path) &&
+    isForcedEsModule(args.path, moduleScopeLookupFor(options))
+  ) {
+    return { errors: [forcedEsModuleError(args.path)] };
+  }
+
   const contents = await convertToCommonJs(source, loader, args, options);
+  recordConversion(options, args.path, contents, source);
   return { ...withResolveDir, contents, loader: 'js' };
 }
 
@@ -302,7 +357,9 @@ export function createModuleNamespacePlugin(): esbuild.Plugin {
         };
       };
 
-      build.onResolve({ filter: /.*/ }, (args) => {
+      const handle = (
+        args: esbuild.OnResolveArgs,
+      ): Promise<esbuild.OnResolveResult> | undefined => {
         const pluginData = args.pluginData as ResolvePluginData | undefined;
         if (pluginData?.temporalModuleIsolationResolving) {
           return undefined;
@@ -311,9 +368,9 @@ export function createModuleNamespacePlugin(): esbuild.Plugin {
           return undefined;
         }
 
-        const isRelative = args.path.startsWith('.') || isAbsolute(args.path);
+        const isPath = args.path.startsWith('.') || isAbsolute(args.path);
         if (
-          isRelative &&
+          isPath &&
           !isForcedEsModule(resolve(args.resolveDir, args.path), isModuleScope)
         ) {
           // Resolves natively into the `file` namespace; the fallback plugin
@@ -328,7 +385,15 @@ export function createModuleNamespacePlugin(): esbuild.Plugin {
           resolutions.set(key, resolution);
         }
         return resolution;
-      });
+      };
+
+      // esbuild evaluates these filters in Go, so an import that matches
+      // neither never crosses into JavaScript. Bare and absolute specifiers
+      // can land anywhere and always come here. Relative imports only come
+      // here from modules already in the namespace, which live in an ES module
+      // scope; relative imports between ordinary files stay native.
+      build.onResolve({ filter: /^[^.]/ }, handle);
+      build.onResolve({ filter: /^\./, namespace: MODULE_NAMESPACE }, handle);
     },
   };
 }
@@ -373,12 +438,40 @@ export function wrapPluginsForModuleIsolation(
 }
 
 /**
+ * Whether a file on disk needs conversion, cached across builds by path,
+ * modification time, and size. Watch mode and test suites rebuild the same
+ * dependencies over and over; unchanged files then cost a `stat`, not a read
+ * and a lex.
+ */
+const conversionDecisions = new Map<
+  string,
+  { mtimeMs: number; size: number; needed: boolean }
+>();
+
+async function fileNeedsConversion(
+  path: string,
+  loader: esbuild.Loader,
+): Promise<boolean> {
+  if (loader !== 'js') return true;
+  const { mtimeMs, size } = await stat(path);
+  const cached = conversionDecisions.get(path);
+  if (cached?.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.needed;
+  }
+  await lexerReady;
+  const needed = needsConversion(loader, path, await readFile(path, 'utf8'));
+  conversionDecisions.set(path, { mtimeMs, size, needed });
+  return needed;
+}
+
+/**
  * The last plugin in the list: loads and converts source modules no other
  * plugin loaded, such as ES module dependencies in `node_modules`.
  *
- * With esbuild, source modules live in the `temporal-module` namespace. Bun.build
- * has no `build.resolve` to move them there, so for Bun this loads source
- * files from the `file` namespace instead (`namespace: 'file'`).
+ * esbuild uses two of these: one for the `temporal-module` namespace and one
+ * for the `file` namespace, which holds modules outside an ES module scope.
+ * Bun.build decides CommonJS from syntax alone, so it uses only the `file`
+ * one.
  */
 export function createCommonJsFallbackPlugin(
   options: ModuleIsolationOptions & { namespace?: typeof MODULE_NAMESPACE | 'file' },
@@ -390,14 +483,11 @@ export function createCommonJsFallbackPlugin(
     setup(build) {
       build.onLoad({ filter, namespace }, async (args) => {
         const loader = loaderForPath(args.path) ?? 'js';
-        const contents = await readFile(args.path, 'utf8');
-        if (namespace === 'file') {
-          await lexerReady;
-          if (!needsConversion(loader, args.path, contents)) {
-            // Plain CommonJS: let the bundler load it natively.
-            return undefined;
-          }
+        if (namespace === 'file' && !(await fileNeedsConversion(args.path, loader))) {
+          // Plain CommonJS: let the bundler load it natively.
+          return undefined;
         }
+        const contents = await readFile(args.path, 'utf8');
         return toCommonJsLoadResult(
           { contents, loader, resolveDir: dirname(args.path) },
           args,
@@ -503,8 +593,12 @@ export function routeCommonJsThroughModuleCache(code: string): string {
   if (matches.length === 0) {
     if (code.includes('__commonJS(')) {
       throw new Error(
-        "Could not find the bundler's __commonJS helper to route modules through the Worker module cache. " +
+        write(
+          "Could not find the bundler's __commonJS helper to route modules through the Worker module cache.",
           'The esbuild or Bun output format may have changed.',
+        )
+          .toString()
+          .trimEnd(),
       );
     }
     return code;
@@ -512,8 +606,12 @@ export function routeCommonJsThroughModuleCache(code: string): string {
 
   if (matches.length > 1) {
     throw new Error(
-      `Expected one __commonJS helper in the bundle, found ${matches.length}. ` +
+      write(
+        `Expected one __commonJS helper in the bundle, found ${matches.length}.`,
         'The esbuild or Bun output format may have changed.',
+      )
+        .toString()
+        .trimEnd(),
     );
   }
 
@@ -526,4 +624,131 @@ export function routeCommonJsThroughModuleCache(code: string): string {
   const replacement = MODULE_CACHE_COMMONJS_HELPER.split('\n').join(' ');
   const padded = replacement + '\n'.repeat(lineCount - 1);
   return code.slice(0, match.index) + padded + code.slice(match.index + match[0].length);
+}
+
+/**
+ * A converted module's source map back to its original source, kept so build
+ * errors can point at the original file instead of the converted CommonJS.
+ */
+interface ConversionRecord {
+  map: string;
+  source: string;
+  trace?: TraceMap;
+}
+
+const conversionsByBuild = new WeakMap<
+  ModuleIsolationOptions,
+  Map<string, ConversionRecord>
+>();
+
+function recordConversion(
+  options: ModuleIsolationOptions,
+  path: string,
+  convertedCode: string,
+  source: string,
+): void {
+  const match = convertedCode.match(INLINE_SOURCE_MAP);
+  if (!match?.[2]) return;
+  let conversions = conversionsByBuild.get(options);
+  if (!conversions) {
+    conversions = new Map();
+    conversionsByBuild.set(options, conversions);
+  }
+  conversions.set(path, {
+    map: Buffer.from(match[2], 'base64').toString('utf8'),
+    source,
+  });
+}
+
+/** A location in a build message: esbuild's lines are 1-based, columns 0-based. */
+export interface MessageLocation {
+  file: string;
+  line: number;
+  column: number;
+  lineText?: string | undefined;
+}
+
+/**
+ * Map a build message location from converted code back to the original
+ * source, and rewrite its file without the internal namespace, relative to
+ * `baseDirectory`. Locations outside converted modules only get the path fix.
+ */
+export function remapLocation(
+  options: ModuleIsolationOptions,
+  location: MessageLocation,
+  baseDirectory: string,
+): MessageLocation {
+  const withoutNamespace = location.file.startsWith(`${MODULE_NAMESPACE}:`)
+    ? location.file.slice(MODULE_NAMESPACE.length + 1)
+    : location.file;
+  const absolutePath = isAbsolute(withoutNamespace)
+    ? withoutNamespace
+    : resolve(baseDirectory, withoutNamespace);
+  const file = relative(baseDirectory, absolutePath);
+
+  const record = conversionsByBuild.get(options)?.get(absolutePath);
+  if (!record) {
+    return { ...location, file };
+  }
+
+  record.trace ??= new TraceMap(record.map as never);
+  const original = originalPositionFor(record.trace, {
+    line: location.line,
+    column: location.column,
+  });
+  if (original.line === null) {
+    return { ...location, file };
+  }
+  return {
+    file,
+    line: original.line,
+    column: original.column,
+    lineText: record.source.split('\n')[original.line - 1],
+  };
+}
+
+/** The plugin that relays resolution errors; its name would only mislead. */
+const RELAYING_PLUGIN = 'temporal-module-namespace';
+
+/**
+ * Remap esbuild build messages in place, so errors thrown from a build or a
+ * rebuild point at original sources.
+ */
+export function remapBuildMessages(
+  messages: esbuild.Message[],
+  options: ModuleIsolationOptions,
+  baseDirectory: string,
+): void {
+  for (const message of messages) {
+    if (message.pluginName === RELAYING_PLUGIN) {
+      message.pluginName = '';
+    }
+    if (!message.location) continue;
+    const remapped = remapLocation(options, message.location, baseDirectory);
+    message.location.file = remapped.file;
+    message.location.namespace = 'file';
+    message.location.line = remapped.line;
+    message.location.column = remapped.column;
+    message.location.lineText = remapped.lineText ?? message.location.lineText;
+  }
+}
+
+/**
+ * Describe esbuild errors the way esbuild's own message does
+ * (`file:line:column: ERROR: text`), one per list item.
+ */
+export function describeBuildMessages(messages: esbuild.Message[]): string {
+  const lines = messages.map((message) => {
+    const plugin = message.pluginName ? `[plugin: ${message.pluginName}] ` : '';
+    const where = message.location
+      ? `${message.location.file}:${message.location.line}:${message.location.column}: `
+      : '';
+    return `${where}ERROR: ${plugin}${message.text}`;
+  });
+  return write(
+    `Build failed with ${messages.length} error${messages.length === 1 ? '' : 's'}:`,
+  )
+    .list(...lines)
+    .toString()
+    .trimEnd();
 }

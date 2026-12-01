@@ -89,6 +89,10 @@ Webpack gets this for free, because every module in its bundle is a factory requ
 
 A workflow module containing `let counter = 0` whose workflow increments and returns it gives `1`, `1`, `1` across three executions, exactly as the Webpack bundle does, including when executions interleave. Modules that a plugin you add serves without JavaScript or TypeScript contents, such as JSON or text, aren't converted. They're data, so sharing them is harmless.
 
+Only files that need it are converted: TypeScript and JSX always, and JavaScript when it contains `import` or `export`. Plain CommonJS, including most of the Temporal SDK, loads natively. Build errors in a converted file point at its original line and column.
+
+With the esbuild backend, one import pattern can't be isolated: a relative path from an ordinary package into a package with `"type": "module"`, such as `../../other-package/src/state.ts` in a monorepo. esbuild would treat the converted file as an ES module, so the build fails with an error naming the file instead of silently sharing its state. Import it by its package name instead.
+
 ## Features
 
 ### Better Error Messages
