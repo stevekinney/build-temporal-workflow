@@ -2,10 +2,11 @@
  * Tests for per-workflow module isolation.
  */
 
-import { resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { createContext, Script } from 'node:vm';
 
-import { describe, expect, it } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 
 import { describeBundlerModes } from '../test/bundler-modes';
 import { bundleWorkflowCode } from './bundler';
@@ -239,5 +240,62 @@ describeBundlerModes('build errors in converted modules', (bundler) => {
     // `'./does-not-exist'` starts at line 4, column 24 of the original file.
     expect(details).toContain('test/fixtures/missing-import/workflows.ts:4:24');
     expect(details).not.toContain('temporal-module');
+  });
+});
+
+describeBundlerModes('dynamic imports in dependencies', (bundler) => {
+  // A dependency that loads an ES-module-only package with `import()`. The
+  // fixture is generated under the ignored `.tmp` directory because it needs a
+  // `node_modules` folder; the SDK still resolves from the repository's own.
+  let root: string;
+
+  beforeAll(() => {
+    const tmp = resolve(import.meta.dir, '../.tmp');
+    mkdirSync(tmp, { recursive: true });
+    root = mkdtempSync(join(tmp, 'dynamic-import-'));
+    const files: Record<string, string> = {
+      'package.json': JSON.stringify({ name: 'dynamic-import-fixture', private: true }),
+      'node_modules/esm-only/package.json': JSON.stringify({
+        name: 'esm-only',
+        type: 'module',
+        main: 'index.js',
+      }),
+      'node_modules/esm-only/index.js':
+        'let count = 0;\nexport function next() {\n  count += 1;\n  return count;\n}\n',
+      'node_modules/cjs-loader/package.json': JSON.stringify({
+        name: 'cjs-loader',
+        main: 'index.js',
+      }),
+      'node_modules/cjs-loader/index.js': 'exports.load = () => import("esm-only");\n',
+      'workflows.ts':
+        "import { load } from 'cjs-loader';\n\nexport async function dynamicImportWorkflow(): Promise<number> {\n  const { next } = await load();\n  return next();\n}\n",
+    };
+    for (const [path, contents] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), contents);
+    }
+  });
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('isolates modules a dependency loads with import()', async () => {
+    const bundle = await bundleWorkflowCode({
+      workflowsPath: join(root, 'workflows.ts'),
+      bundler,
+    });
+    const context = createReusableContext();
+    new Script(bundle.code).runInContext(context);
+
+    const results: unknown[] = [];
+    for (let activation = 0; activation < 2; activation++) {
+      context.__TEMPORAL_ACTIVATOR__ = { moduleCache: new Map() };
+      results.push(
+        await context.__TEMPORAL__!.importWorkflows()['dynamicImportWorkflow']!(),
+      );
+      context.__TEMPORAL_ACTIVATOR__ = undefined;
+    }
+    expect(results).toEqual([1, 1]);
   });
 });

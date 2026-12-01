@@ -24,9 +24,6 @@ const SAMPLES_DIR = resolve(import.meta.dirname, '..', '.tmp', 'samples-typescri
 /** Written after `npm install` exits, so a killed install never looks done. */
 const INSTALL_MARKER = '.build-temporal-workflow-install';
 
-/** Parallel `npm install` runs during preparation. */
-const INSTALL_CONCURRENCY = 4;
-
 interface SampleResult {
   name: string;
   status: 'pass' | 'fail' | 'skip';
@@ -131,14 +128,13 @@ export async function prepareSamples(): Promise<void> {
   const samples = await discoverSamples();
   console.log(`Installing dependencies for ${samples.length} samples...`);
 
-  const queue = [...samples];
-  const worker = async (): Promise<void> => {
-    for (let sample = queue.shift(); sample; sample = queue.shift()) {
-      const outcome = await installSample(sample);
-      console.log(`  ${sample.name} ... ${outcome.status}`);
-    }
-  };
-  await Promise.all(Array.from({ length: INSTALL_CONCURRENCY }, worker));
+  // One install at a time: concurrent `npm install` runs share npm's cache and
+  // crashed with "Exit handler never called!" in CI, which turned samples into
+  // silent skips.
+  for (const sample of samples) {
+    const outcome = await installSample(sample);
+    console.log(`  ${sample.name} ... ${outcome.status}`);
+  }
 }
 
 async function bundleSample(

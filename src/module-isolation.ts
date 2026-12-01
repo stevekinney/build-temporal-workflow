@@ -82,6 +82,13 @@ function needsConversion(loader: esbuild.Loader, path: string, source: string): 
   return usesModuleSyntax(source);
 }
 
+/** Import kinds that load a module into the bundle. */
+const ISOLATED_IMPORT_KINDS = new Set<esbuild.ImportKind>([
+  'import-statement',
+  'require-call',
+  'dynamic-import',
+]);
+
 interface ResolvePluginData {
   temporalModuleIsolationResolving?: true;
 }
@@ -364,7 +371,9 @@ export function createModuleNamespacePlugin(): esbuild.Plugin {
         if (pluginData?.temporalModuleIsolationResolving) {
           return undefined;
         }
-        if (args.kind !== 'import-statement' && args.kind !== 'require-call') {
+        // Dynamic `import()` is forbidden in workflow code, but dependencies use
+        // it, and esbuild bundles their targets like any other module.
+        if (!ISOLATED_IMPORT_KINDS.has(args.kind)) {
           return undefined;
         }
 

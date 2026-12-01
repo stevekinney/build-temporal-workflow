@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Unused exports of ES modules are no longer tree-shaken, because every module is now a CommonJS factory. This matches the official Webpack bundle's default development mode. See "Tree Shaking" in the documentation.
-- `bun test` runs the unit tests in `src` only. The samples compatibility suite is slow and network-bound; run it with `bun run samples:prepare` followed by `bun run test:samples`. Preparation records each sample's install in a marker file, so an interrupted install is redone rather than mistaken for a finished one.
+- `bun test` runs the unit tests in `src` only. The samples compatibility suite is slow and network-bound; run it with `bun run samples:prepare` followed by `bun run test:samples`. Preparation installs samples one at a time (concurrent `npm install` runs crashed in CI) and records each install in a marker file, so an interrupted install is redone rather than mistaken for a finished one.
 - The release workflow runs formatting, lint, typecheck, unit tests, and the samples suite before publishing.
 - Development dependencies now test against `@temporalio/*` 1.27.
 - With the esbuild backend, a relative import from an ordinary package into a `"type": "module"` package fails the build with an explanation, because that module's state can't be isolated. Import it by package name instead.
