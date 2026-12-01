@@ -5,7 +5,7 @@
  * when running under the Bun runtime.
  */
 
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -15,11 +15,16 @@ import { createCrossRuntimePlugin, resolveCrossRuntimeConfig } from './cross-run
 import { generateEntrypoint, hashEntrypoint } from './entrypoint';
 import { WorkflowBundleError } from './errors';
 import { createTemporalPlugin } from './esbuild-plugin';
+import { warnAboutModuleIsolation } from './module-isolation-warning';
 import { loadDeterminismPolicy } from './policy';
-import { shimEsbuildOutput, validateShimmedOutput } from './shim';
+import { shimEsbuildOutput, shimSourceMap, validateShimmedOutput } from './shim';
 import { createTsconfigPathsPlugin } from './tsconfig-paths';
 import type { BundleMetadata, InputFlavor, Logger, WorkflowBundle } from './types';
-import { getBundlerVersion, getTemporalSdkVersion } from './validate';
+import {
+  getBundlerVersion,
+  getTemporalSdkVersion,
+  getTemporalWorkerVersion,
+} from './validate';
 
 /**
  * Check if the Bun.build API is available.
@@ -121,7 +126,7 @@ export async function bunBuildBundle(options: {
     ? options.workflowsPath
     : dirname(options.workflowsPath);
   const tempEntrypoint = join(resolveDir, `__temporal_entrypoint_${entryHash}__.js`);
-  const tempOutdir = join(tmpdir(), `temporal-bun-out-${Date.now()}`);
+  const tempOutdir = createBuildOutputDirectory();
 
   try {
     // Write entrypoint
@@ -281,7 +286,9 @@ function processOutput(
   warnings: string[] = [],
 ): WorkflowBundle {
   // Apply shim
-  const shimmedCode = shimEsbuildOutput(code);
+  warnAboutModuleIsolation();
+  const shimOptions = { sdkVersion: getTemporalWorkerVersion() };
+  const shimmedCode = shimEsbuildOutput(code, shimOptions);
 
   // Validate shimmed output
   const shimValidation = validateShimmedOutput(shimmedCode);
@@ -313,7 +320,19 @@ function processOutput(
 
   return {
     code: shimmedCode,
-    sourceMap: sourceMapText,
+    sourceMap: sourceMapText ? shimSourceMap(sourceMapText, shimOptions) : undefined,
     metadata,
   };
+}
+
+/**
+ * Create a fresh temporary output directory for one Bun.build run.
+ *
+ * Each build needs its own directory. Builds used to share
+ * `temporal-bun-out-<Date.now()>`, so parallel builds started in the same
+ * millisecond wrote to one directory and the first to finish deleted the
+ * other's output.
+ */
+export function createBuildOutputDirectory(): string {
+  return mkdtempSync(join(tmpdir(), 'temporal-bun-out-'));
 }

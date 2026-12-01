@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-01
+
+### Fixed
+
+- Bundles build again with `@temporalio/workflow` 1.25.0 and later. The synthetic entrypoint required `@temporalio/workflow/lib/worker-interface.js` and `lib/global-overrides.js`, which the SDK's new `exports` map resolves to `….js.js`. The specifiers now omit the extension, which resolves on both old and new SDK versions.
+- Bundles now start with the `/* @temporalio/workflow-bundle {"sdkVersion":"…"} */` annotation that recent Workers require, carrying the installed `@temporalio/worker` version.
+- Source maps now account for the lines the shim adds above the esbuild output. Previously every mapping pointed several lines too high, so stack traces resolved to the wrong source lines. Inline and external source maps are both shifted.
+- Parallel builds with the Bun.build backend no longer interfere with each other. Each build used a `temporal-bun-out-<timestamp>` output directory, so builds that started in the same millisecond shared one, and the first to finish deleted the other's output (seen as an `ENOENT` from `preloadBundles`). Each build now gets its own directory from `mkdtemp`.
+
+### Added
+
+- A one-time process warning, `BUILD_TEMPORAL_WORKFLOW_MODULE_ISOLATION`, and a "Module isolation" README section. Bundles from this package don't isolate module-level state between workflow executions when the Worker reuses its V8 context, which is the default, so Workers must set `reuseV8Context: false`. Every documentation example now does.
+- `MODULE_ISOLATION_WARNING_CODE` export.
+
+### Changed
+
+- Development dependencies now test against `@temporalio/*` 1.27.
+
 ## [0.4.0] - 2026-02-16
 
 ### Fixed

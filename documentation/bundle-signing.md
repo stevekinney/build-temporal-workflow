@@ -191,6 +191,7 @@ if (!isValid) {
 
 const worker = await Worker.create({
   workflowBundle: { code: signed.code },
+  reuseV8Context: false, // See "Module isolation" in the README
   taskQueue: 'my-queue',
 });
 ```

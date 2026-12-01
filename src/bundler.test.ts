@@ -88,7 +88,9 @@ describeBundlerModes('WorkflowCodeBundler', (bundler) => {
         TextEncoder,
         TextDecoder,
         Date,
-        Math,
+        // A per-sandbox Math: overrideGlobals() assigns Math.random, and sharing the host's
+        // Math object would replace Math.random for the rest of the test process.
+        Math: Object.create(Math) as Math,
         Object,
         Array,
         String,
@@ -475,7 +477,9 @@ describeBundlerModes('WorkflowCodeBundler', (bundler) => {
         TextEncoder,
         TextDecoder,
         Date,
-        Math,
+        // A per-sandbox Math: overrideGlobals() assigns Math.random, and sharing the host's
+        // Math object would replace Math.random for the rest of the test process.
+        Math: Object.create(Math) as Math,
         Object,
         Array,
         String,

@@ -35,7 +35,7 @@ export interface EntrypointOptions {
  * Generate the synthetic entrypoint code for the workflow bundle.
  *
  * The entrypoint:
- * - Loads @temporalio/workflow/lib/worker-interface.js
+ * - Loads @temporalio/workflow/lib/worker-interface
  * - Calls overrideGlobals() to install deterministic replacements
  * - Exports api, importWorkflows(), and importInterceptors()
  * - Stabilizes workflow function names to survive minification
@@ -52,11 +52,17 @@ export function generateEntrypoint(options: EntrypointOptions): string {
     .map((mod) => `    require(${JSON.stringify(mod)}),`)
     .join('\n');
 
+  // The SDK deep imports omit the `.js` extension on purpose. Starting with
+  // @temporalio/workflow 1.25.0, the package's `exports` map has a `./lib/*`
+  // pattern that appends `.js`, so `lib/worker-interface.js` would resolve to
+  // `lib/worker-interface.js.js`. Without the extension, the specifier resolves
+  // through the exports map on 1.25+ and through ordinary extension lookup on
+  // older versions that have no exports map.
   return `// Auto-generated entrypoint for Temporal workflow bundle
-const api = require('@temporalio/workflow/lib/worker-interface.js');
+const api = require('@temporalio/workflow/lib/worker-interface');
 exports.api = api;
 
-const { overrideGlobals } = require('@temporalio/workflow/lib/global-overrides.js');
+const { overrideGlobals } = require('@temporalio/workflow/lib/global-overrides');
 overrideGlobals();
 
 /**

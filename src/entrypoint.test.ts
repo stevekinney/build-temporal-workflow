@@ -14,8 +14,8 @@ describe('entrypoint', () => {
         workflowInterceptorModules: [],
       });
 
-      expect(code).toContain("require('@temporalio/workflow/lib/worker-interface.js')");
-      expect(code).toContain("require('@temporalio/workflow/lib/global-overrides.js')");
+      expect(code).toContain("require('@temporalio/workflow/lib/worker-interface')");
+      expect(code).toContain("require('@temporalio/workflow/lib/global-overrides')");
       expect(code).toContain('overrideGlobals()');
       expect(code).toContain('exports.api');
       expect(code).toContain('exports.importWorkflows');
@@ -67,7 +67,7 @@ describe('entrypoint', () => {
 
       // Check order: api first, then overrideGlobals, then exports
       const apiIndex = code.indexOf(
-        "require('@temporalio/workflow/lib/worker-interface.js')",
+        "require('@temporalio/workflow/lib/worker-interface')",
       );
       const overrideIndex = code.indexOf('overrideGlobals()');
       const importWorkflowsIndex = code.indexOf('exports.importWorkflows');

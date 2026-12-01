@@ -367,6 +367,33 @@ export function getTemporalSdkVersion(): string | undefined {
   return cachedTemporalSdkVersion;
 }
 
+let cachedTemporalWorkerVersion: string | undefined | null = null;
+
+/**
+ * Get the installed `@temporalio/worker` version, falling back to the
+ * `@temporalio/workflow` version when the worker package can't be resolved.
+ *
+ * The Worker compares a bundle's SDK version annotation against its own
+ * package version, so this is the version the annotation must carry.
+ * Result is cached after first call.
+ */
+export function getTemporalWorkerVersion(): string | undefined {
+  if (cachedTemporalWorkerVersion !== null) {
+    return cachedTemporalWorkerVersion;
+  }
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const pkg = require('@temporalio/worker/package.json') as { version?: string };
+    cachedTemporalWorkerVersion =
+      typeof pkg.version === 'string' ? pkg.version : getTemporalSdkVersion();
+  } catch {
+    cachedTemporalWorkerVersion = getTemporalSdkVersion();
+  }
+
+  return cachedTemporalWorkerVersion;
+}
+
 /**
  * Get the bundler version.
  * Result is cached after first call.

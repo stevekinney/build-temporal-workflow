@@ -38,7 +38,7 @@ The practical impact shows up in three places:
 2. **Development iteration**: Watch mode with esbuild's incremental rebuild is nearly instant. Webpack's watch mode works but carries the same per-build overhead.
 3. **CI pipelines**: Faster bundling means faster deployments. The memory savings also matter in constrained CI environments where you're running multiple jobs on shared runners.
 
-This library is a drop-in replacement. Same function signature, same output shape, same `WorkflowBundle` type. Swap the import and your Workers keep working.
+This library is a near drop-in replacement: same function signature, same output shape, same `WorkflowBundle` type. Workers that load its bundles need `reuseV8Context: false`; see [Module isolation](#module-isolation).
 
 ## Installation
 
@@ -60,7 +60,7 @@ import { bundleWorkflowCode } from '@temporalio/worker';
 import { bundleWorkflowCode } from 'build-temporal-workflow';
 ```
 
-The API is compatible, so in most cases you can swap the import and everything just works:
+The API is compatible. Swap the import and create the Worker with `reuseV8Context: false` (see [Module isolation](#module-isolation)):
 
 ```typescript
 import { Worker } from '@temporalio/worker';
@@ -72,10 +72,23 @@ const bundle = await bundleWorkflowCode({
 
 const worker = await Worker.create({
   workflowBundle: bundle,
+  reuseV8Context: false, // See "Module isolation" in the README
   taskQueue: 'my-task-queue',
   // ...
 });
 ```
+
+## Module isolation
+
+> [!WARNING] Create every Worker that loads one of these bundles with `reuseV8Context: false`.
+
+By default, a Temporal Worker runs every workflow execution in one reused V8 context and gives each execution fresh module state by routing Webpack's module cache through a per-execution proxy. The official Webpack bundle re-runs each workflow module through that cache, so top-level variables start fresh for every workflow execution.
+
+esbuild and Bun.build hoist every module into a single scope, so module bodies run once when the bundle loads. Under a reused context, top-level state in workflow modules is shared by every workflow execution on that Worker. A workflow module containing `let counter = 0` whose workflow increments and returns it gives `1`, `2`, `3` across three executions instead of `1`, `1`, `1`. Shared state like that leaks data between workflow executions and can make replay nondeterministic.
+
+With `reuseV8Context: false`, the Worker creates a fresh context for each workflow execution, and module state is isolated again. That costs more memory per cached workflow than the reused context does.
+
+Each build emits a one-time process warning with the code `BUILD_TEMPORAL_WORKFLOW_MODULE_ISOLATION` (exported as `MODULE_ISOLATION_WARNING_CODE`). Once your Workers set `reuseV8Context: false`, silence it with `node --disable-warning=BUILD_TEMPORAL_WORKFLOW_MODULE_ISOLATION`.
 
 ## Features
 
@@ -162,6 +175,7 @@ if (warnings?.length) {
 
 const worker = await Worker.create({
   workflowBundle: bundle,
+  reuseV8Context: false, // See "Module isolation" in the README
   taskQueue: 'my-queue',
 });
 ```
@@ -419,6 +433,7 @@ import bundle from './workflows?workflow';
 
 const worker = await Worker.create({
   workflowBundle: bundle,
+  reuseV8Context: false, // See "Module isolation" in the README
   taskQueue: 'my-queue',
 });
 ```
@@ -466,6 +481,7 @@ import bundle from './workflows?workflow';
 
 const worker = await Worker.create({
   workflowBundle: bundle,
+  reuseV8Context: false, // See "Module isolation" in the README
   taskQueue: 'my-queue',
 });
 ```

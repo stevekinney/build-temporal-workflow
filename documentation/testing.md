@@ -97,6 +97,7 @@ describe('Order Workflow', () => {
   it('should process order', async () => {
     const worker = await Worker.create({
       workflowBundle: bundle,
+      reuseV8Context: false, // See "Module isolation" in the README
       taskQueue: 'test-queue',
     });
     // ...
@@ -151,6 +152,7 @@ describe('Order Workflow', () => {
     const worker = await Worker.create({
       connection: testEnv.nativeConnection,
       workflowBundle: bundle,
+      reuseV8Context: false, // See "Module isolation" in the README
       taskQueue: 'test-orders',
       activities: {
         // Real or mocked activities

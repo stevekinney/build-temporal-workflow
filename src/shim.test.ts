@@ -2,9 +2,16 @@
  * Tests for the esbuild output shim.
  */
 
+import { getWorkflowBundleSdkVersion } from '@temporalio/worker/lib/workflow/bundle-metadata';
 import { describe, expect, it } from 'bun:test';
 
-import { shimEsbuildOutput, validateShimmedOutput } from './shim';
+import {
+  getShimLineOffset,
+  makeWorkflowBundleVersionAnnotation,
+  shimEsbuildOutput,
+  shimSourceMap,
+  validateShimmedOutput,
+} from './shim';
 
 function parseInlineSourceMapLikeTemporal(code: string): unknown {
   const marker = 'base64,';
@@ -66,6 +73,48 @@ describe('shim', () => {
       expect(trimmed.endsWith(directive)).toBe(true);
       expect(() => parseInlineSourceMapLikeTemporal(shimmed)).not.toThrow();
       expect(parseInlineSourceMapLikeTemporal(shimmed)).toEqual({ version: 3 });
+    });
+
+    it('writes the SDK version annotation on line one in the format the Worker parses', () => {
+      const shimmed = shimEsbuildOutput('module.exports = {};', { sdkVersion: '1.27.0' });
+
+      expect(shimmed.split('\n')[0]).toBe(makeWorkflowBundleVersionAnnotation('1.27.0'));
+      expect(getWorkflowBundleSdkVersion(shimmed)).toBe('1.27.0');
+    });
+
+    it('omits the SDK version annotation when no version is given', () => {
+      const shimmed = shimEsbuildOutput('module.exports = {};');
+
+      expect(shimmed.startsWith('(function()')).toBe(true);
+    });
+
+    it('shifts inline source map mappings by the lines the shim adds', () => {
+      const map = { version: 3, sources: ['a.ts'], names: [], mappings: 'AAAA' };
+      const encoded = Buffer.from(JSON.stringify(map)).toString('base64');
+      const code = `module.exports = {};\n//# sourceMappingURL=data:application/json;base64,${encoded}\n`;
+      const options = { sdkVersion: '1.27.0' };
+
+      const shimmed = shimEsbuildOutput(code, options);
+      const parsed = parseInlineSourceMapLikeTemporal(shimmed) as { mappings: string };
+      const offset = getShimLineOffset(options);
+
+      expect(parsed.mappings).toBe(`${';'.repeat(offset)}AAAA`);
+      // The first line of esbuild output lands exactly `offset` lines down.
+      expect(shimmed.split('\n')[offset]).toBe('module.exports = {};');
+    });
+
+    it('shifts external source maps by the same number of lines', () => {
+      const map = JSON.stringify({
+        version: 3,
+        sources: ['a.ts'],
+        names: [],
+        mappings: 'AAAA',
+      });
+      const options = { sdkVersion: '1.27.0' };
+
+      const shifted = JSON.parse(shimSourceMap(map, options)) as { mappings: string };
+
+      expect(shifted.mappings).toBe(`${';'.repeat(getShimLineOffset(options))}AAAA`);
     });
 
     it('demonstrates Temporal-style parse failure when code trails inline source map', () => {

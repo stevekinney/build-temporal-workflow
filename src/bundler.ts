@@ -16,8 +16,9 @@ import { findAllDependencyChains, formatDependencyChain } from './dependency-cha
 import { generateEntrypoint, hashEntrypoint } from './entrypoint';
 import { WorkflowBundleError } from './errors';
 import { createTemporalPlugin } from './esbuild-plugin';
+import { warnAboutModuleIsolation } from './module-isolation-warning';
 import { loadDeterminismPolicy } from './policy';
-import { shimEsbuildOutput } from './shim';
+import { shimEsbuildOutput, shimSourceMap } from './shim';
 import { createTsconfigPathsPlugin, findTsconfig } from './tsconfig-paths';
 import type {
   BuildMetadata,
@@ -30,7 +31,11 @@ import type {
   WatchOptions,
   WorkflowBundle,
 } from './types';
-import { getBundlerVersion, getTemporalSdkVersion } from './validate';
+import {
+  getBundlerVersion,
+  getTemporalSdkVersion,
+  getTemporalWorkerVersion,
+} from './validate';
 
 /**
  * Default logger that does nothing.
@@ -456,7 +461,9 @@ export class WorkflowCodeBundler {
     // Apply shim to the output
     // Hash the actual bundle content to prevent module cache collisions
     // when workflow code changes but entrypoint config stays the same
-    const shimmedCode = shimEsbuildOutput(bundleFile.text);
+    warnAboutModuleIsolation();
+    const shimOptions = { sdkVersion: getTemporalWorkerVersion() };
+    const shimmedCode = shimEsbuildOutput(bundleFile.text, shimOptions);
 
     const buildTime = Date.now() - startTime;
     const sizeKB = (shimmedCode.length / 1024).toFixed(1);
@@ -482,7 +489,7 @@ export class WorkflowCodeBundler {
 
     return {
       code: shimmedCode,
-      sourceMap: mapFile?.text,
+      sourceMap: mapFile ? shimSourceMap(mapFile.text, shimOptions) : undefined,
       metadata,
     };
   }
@@ -790,7 +797,9 @@ export class WorkflowCodeBundler {
     }
 
     // Apply shim to the output
-    const shimmedCode = shimEsbuildOutput(bundleFile.text);
+    warnAboutModuleIsolation();
+    const shimOptions = { sdkVersion: getTemporalWorkerVersion() };
+    const shimmedCode = shimEsbuildOutput(bundleFile.text, shimOptions);
 
     // Build metadata
     const metadata: BundleMetadata | undefined = this.report
@@ -807,7 +816,7 @@ export class WorkflowCodeBundler {
 
     return {
       code: shimmedCode,
-      sourceMap: mapFile?.text,
+      sourceMap: mapFile ? shimSourceMap(mapFile.text, shimOptions) : undefined,
       metadata,
     };
   }
