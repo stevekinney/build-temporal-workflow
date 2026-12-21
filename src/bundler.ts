@@ -549,7 +549,7 @@ export class WorkflowCodeBundler {
   ): esbuild.Plugin[] {
     const isolationOptions = this.isolationOptions;
     return [
-      createModuleNamespacePlugin(),
+      createModuleNamespacePlugin(isolationOptions),
       ...wrapPluginsForModuleIsolation(
         [
           crossRuntimePlugin,
@@ -562,7 +562,7 @@ export class WorkflowCodeBundler {
         isolationOptions,
       ),
       createCommonJsFallbackPlugin(isolationOptions),
-      createCommonJsFallbackPlugin({ ...isolationOptions, namespace: 'file' }),
+      createCommonJsFallbackPlugin(isolationOptions, 'file'),
     ];
   }
 

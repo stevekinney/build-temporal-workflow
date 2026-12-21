@@ -15,7 +15,9 @@
  * 1. Source files resolve into the `temporal-module` namespace. esbuild decides
  *    whether a `file` module is CommonJS partly from the nearest package.json
  *    (`"type": "module"` forces ES module semantics), and a custom namespace
- *    opts out of that, so the syntax alone decides.
+ *    opts out of that, so the syntax alone decides. A `.mjs` or `.mts`
+ *    extension forces ES module semantics in every namespace, so those paths
+ *    get a suffix there.
  * 2. Every JavaScript and TypeScript module is converted to CommonJS as it is
  *    loaded, so the bundler wraps each one in a lazily invoked `__commonJS`
  *    factory instead of hoisting it.
@@ -29,12 +31,38 @@ import { readFile, stat } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import { originalPositionFor, TraceMap } from '@jridgewell/trace-mapping';
-import { init as initModuleLexer, parse as parseModule } from 'es-module-lexer';
+import {
+  ImportType,
+  init as initModuleLexer,
+  parse as parseModule,
+} from 'es-module-lexer';
 import type * as esbuild from 'esbuild';
 import { write } from 'prose-writer';
 
 /** The namespace converted source modules live in during a build. */
 export const MODULE_NAMESPACE = 'temporal-module';
+
+/**
+ * esbuild treats a module whose path ends in `.mjs` or `.mts` as an ES module
+ * in every namespace, which would leave a converted module's `module` and
+ * `exports` pointing at globals. In the `temporal-module` namespace those paths
+ * get this suffix, so the converted syntax decides. It ends in `.js` so that
+ * plugin filters for source files, such as the one that finds dynamic imports,
+ * still match.
+ */
+const COMMONJS_PATH_SUFFIX = '?temporal-commonjs.js';
+
+/** The path a source file has in the `temporal-module` namespace. */
+function toNamespacePath(path: string): string {
+  return /\.m[jt]s$/.test(path) ? `${path}${COMMONJS_PATH_SUFFIX}` : path;
+}
+
+/** The source file a `temporal-module` namespace path stands for. */
+function fromNamespacePath(path: string): string {
+  return path.endsWith(COMMONJS_PATH_SUFFIX)
+    ? path.slice(0, -COMMONJS_PATH_SUFFIX.length)
+    : path;
+}
 
 const CONVERTIBLE_LOADERS = new Set<esbuild.Loader>(['js', 'jsx', 'ts', 'tsx']);
 
@@ -257,8 +285,79 @@ async function toCommonJsLoadResult(
   }
 
   const contents = await convertToCommonJs(source, loader, args, options);
-  recordConversion(options, args.path, contents, source);
+  recordConversion(options, args.path, contents, source, loader);
   return { ...withResolveDir, contents, loader: 'js' };
+}
+
+/**
+ * The specifiers in a module's static `import` and `export … from` statements.
+ */
+function staticImportsOf(source: string): ReadonlySet<string> {
+  const specifiers = new Set<string>();
+  for (const { n: specifier, t: type } of parseModule(source)[0]) {
+    if (type === ImportType.Static && specifier !== undefined) {
+      specifiers.add(specifier);
+    }
+  }
+  return specifiers;
+}
+
+/**
+ * The specifiers a converted module loaded with static `import` and
+ * `export … from` statements before conversion turned them into `require()`
+ * calls. Dynamic `import()` survives conversion, so it isn't included.
+ *
+ * es-module-lexer reads JavaScript and nearly all TypeScript as written, but
+ * some TypeScript, such as `import x = require('y')`, makes it throw. Those
+ * modules are lexed again with their types stripped.
+ */
+async function staticImportsBeforeConversion(
+  record: ConversionRecord,
+  options: ModuleIsolationOptions,
+): Promise<ReadonlySet<string>> {
+  await lexerReady;
+  try {
+    return staticImportsOf(record.source);
+  } catch {
+    try {
+      const { code } = await options.esbuild.transform(record.source, {
+        loader: record.loader,
+        logLevel: 'silent',
+        // Keep imports whose bindings are unused, as the conversion may have.
+        tsconfigRaw: { compilerOptions: { verbatimModuleSyntax: true } },
+      });
+      return staticImportsOf(code);
+    } catch {
+      return new Set();
+    }
+  }
+}
+
+/**
+ * The kind an import had before its module was converted to CommonJS.
+ *
+ * Conversion turns `import` and `export … from` statements into `require()`
+ * calls, and esbuild resolves a `require()` call with the `require` export
+ * condition. A package whose `exports` map lists only `import` would then fail
+ * to resolve, and a package with both would resolve to its CommonJS build. So
+ * a `require()` call that was an import in the original source is resolved as
+ * an import, while `require()` calls that were already in the source keep the
+ * `require` condition.
+ */
+async function importKindBeforeConversion(
+  args: esbuild.OnResolveArgs,
+  options: ModuleIsolationOptions,
+): Promise<esbuild.ImportKind> {
+  if (args.kind !== 'require-call') {
+    return args.kind;
+  }
+  const record = conversionsByBuild.get(options)?.get(fromNamespacePath(args.importer));
+  if (!record) {
+    return args.kind;
+  }
+  record.staticImports ??= staticImportsBeforeConversion(record, options);
+  const staticImports = await record.staticImports;
+  return staticImports.has(args.path) ? 'import-statement' : args.kind;
 }
 
 /**
@@ -321,9 +420,17 @@ function isForcedEsModule(
  * Everything else stays in the `file` namespace and resolves natively. For a
  * relative import, the target's directory is known before resolution, so most
  * imports skip `build.resolve` entirely; bare specifiers resolve once per
- * importer directory and are cached.
+ * importer directory and import kind, and are cached.
+ *
+ * Bare specifiers that a converted module originally imported resolve as
+ * imports, with the `import` export condition, as they would have without
+ * conversion (see `importKindBeforeConversion`). That needs `build.resolve`,
+ * which Bun.build's plugin API doesn't implement, so this plugin is esbuild
+ * only.
  */
-export function createModuleNamespacePlugin(): esbuild.Plugin {
+export function createModuleNamespacePlugin(
+  options: ModuleIsolationOptions,
+): esbuild.Plugin {
   return {
     name: 'temporal-module-namespace',
     setup(build) {
@@ -332,10 +439,11 @@ export function createModuleNamespacePlugin(): esbuild.Plugin {
 
       const resolveIntoNamespace = async (
         args: esbuild.OnResolveArgs,
+        kind: esbuild.ImportKind,
       ): Promise<esbuild.OnResolveResult> => {
         const resolved = await build.resolve(args.path, {
-          kind: args.kind,
-          importer: args.importer,
+          kind,
+          importer: fromNamespacePath(args.importer),
           namespace: args.namespace === MODULE_NAMESPACE ? 'file' : args.namespace,
           resolveDir: args.resolveDir,
           pluginData: {
@@ -354,7 +462,7 @@ export function createModuleNamespacePlugin(): esbuild.Plugin {
           isForcedEsModule(resolved.path, isModuleScope);
 
         return {
-          path: resolved.path,
+          path: moveToNamespace ? toNamespacePath(resolved.path) : resolved.path,
           namespace: moveToNamespace ? MODULE_NAMESPACE : resolved.namespace,
           external: resolved.external,
           sideEffects: resolved.sideEffects,
@@ -362,6 +470,19 @@ export function createModuleNamespacePlugin(): esbuild.Plugin {
           suffix: resolved.suffix,
           warnings: resolved.warnings,
         };
+      };
+
+      const resolveCached = async (
+        args: esbuild.OnResolveArgs,
+      ): Promise<esbuild.OnResolveResult> => {
+        const kind = await importKindBeforeConversion(args, options);
+        const key = `${kind}\0${args.namespace}\0${args.resolveDir}\0${args.path}`;
+        let resolution = resolutions.get(key);
+        if (!resolution) {
+          resolution = resolveIntoNamespace(args, kind);
+          resolutions.set(key, resolution);
+        }
+        return resolution;
       };
 
       const handle = (
@@ -383,17 +504,12 @@ export function createModuleNamespacePlugin(): esbuild.Plugin {
           !isForcedEsModule(resolve(args.resolveDir, args.path), isModuleScope)
         ) {
           // Resolves natively into the `file` namespace; the fallback plugin
-          // converts it there if it contains module syntax.
+          // converts it there if it contains module syntax. Paths don't go
+          // through `exports` maps, so they skip `importKindBeforeConversion`.
           return undefined;
         }
 
-        const key = `${args.kind}\0${args.namespace}\0${args.resolveDir}\0${args.path}`;
-        let resolution = resolutions.get(key);
-        if (!resolution) {
-          resolution = resolveIntoNamespace(args);
-          resolutions.set(key, resolution);
-        }
-        return resolution;
+        return resolveCached(args);
       };
 
       // esbuild evaluates these filters in Go, so an import that matches
@@ -407,8 +523,23 @@ export function createModuleNamespacePlugin(): esbuild.Plugin {
   };
 }
 
+/** Load arguments that name the source file, even for a namespaced module. */
+function withSourcePath(args: esbuild.OnLoadArgs): esbuild.OnLoadArgs {
+  return args.namespace === MODULE_NAMESPACE
+    ? { ...args, path: fromNamespacePath(args.path) }
+    : args;
+}
+
+/** Resolve arguments that name the importer's source file. */
+function withSourceImporter(args: esbuild.OnResolveArgs): esbuild.OnResolveArgs {
+  return args.namespace === MODULE_NAMESPACE
+    ? { ...args, importer: fromNamespacePath(args.importer) }
+    : args;
+}
+
 /**
  * Wrap plugins so every `onLoad` result they produce is converted to CommonJS.
+ * Their callbacks see source file paths, not namespaced ones.
  */
 export function wrapPluginsForModuleIsolation(
   plugins: esbuild.Plugin[],
@@ -430,10 +561,26 @@ export function wrapPluginsForModuleIsolation(
                 | undefined
                 | Promise<esbuild.OnLoadResult | null | undefined>,
             ) =>
-              target.onLoad(filterOptions, async (args) => {
+              target.onLoad(filterOptions, async (namespacedArgs) => {
+                const args = withSourcePath(namespacedArgs);
                 const result = await callback(args);
                 return result ? toCommonJsLoadResult(result, args, options) : result;
               });
+          }
+          if (property === 'onResolve') {
+            return (
+              filterOptions: esbuild.OnResolveOptions,
+              callback: (
+                args: esbuild.OnResolveArgs,
+              ) =>
+                | esbuild.OnResolveResult
+                | null
+                | undefined
+                | Promise<esbuild.OnResolveResult | null | undefined>,
+            ) =>
+              target.onResolve(filterOptions, (args) =>
+                callback(withSourceImporter(args)),
+              );
           }
           const value: unknown = Reflect.get(target, property, receiver);
           return typeof value === 'function'
@@ -481,16 +628,20 @@ async function fileNeedsConversion(
  * for the `file` namespace, which holds modules outside an ES module scope.
  * Bun.build decides CommonJS from syntax alone, so it uses only the `file`
  * one.
+ *
+ * Every plugin of a build gets the same `options` object, which keys the
+ * build's conversion records.
  */
 export function createCommonJsFallbackPlugin(
-  options: ModuleIsolationOptions & { namespace?: typeof MODULE_NAMESPACE | 'file' },
+  options: ModuleIsolationOptions,
+  namespace: typeof MODULE_NAMESPACE | 'file' = MODULE_NAMESPACE,
 ): esbuild.Plugin {
-  const namespace = options.namespace ?? MODULE_NAMESPACE;
   const filter = namespace === 'file' ? SOURCE_FILE_PATTERN : /.*/;
   return {
     name: 'temporal-module-isolation',
     setup(build) {
-      build.onLoad({ filter, namespace }, async (args) => {
+      build.onLoad({ filter, namespace }, async (namespacedArgs) => {
+        const args = withSourcePath(namespacedArgs);
         const loader = loaderForPath(args.path) ?? 'js';
         if (namespace === 'file' && !(await fileNeedsConversion(args.path, loader))) {
           // Plain CommonJS: let the bundler load it natively.
@@ -517,8 +668,8 @@ export function restoreModulePaths(text: string, baseDirectory: string): string 
   if (!text.includes(`${MODULE_NAMESPACE}:`)) {
     return text;
   }
-  return text.replace(NAMESPACED_PATH, (_, absolutePath: string) =>
-    relative(baseDirectory, absolutePath),
+  return text.replace(NAMESPACED_PATH, (_, namespacedPath: string) =>
+    relative(baseDirectory, fromNamespacePath(namespacedPath)),
   );
 }
 
@@ -563,6 +714,13 @@ export function restoreMetafilePaths(
  *
  * Module ids are assigned in definition order, which is identical every time
  * the bundle runs, so they are stable within and across V8 contexts.
+ *
+ * A module whose factory throws stays in the cache, so requiring it again
+ * returns its partial exports. That is what the official Webpack bundle does
+ * (Webpack's `output.strictModuleExceptionHandling` defaults to `false`), and
+ * what esbuild did before 0.28.1. esbuild 0.28.1 and later run the factory again
+ * instead; this helper replaces theirs, so bundles behave the same whichever
+ * esbuild version built them.
  */
 const MODULE_CACHE_COMMONJS_HELPER = `var __temporalModuleCount = 0;
 var __commonJS = (cb) => {
@@ -580,9 +738,14 @@ var __commonJS = (cb) => {
   };
 };`;
 
-/** esbuild: a three-line arrow returning `function __require() { … }`. */
+/**
+ * esbuild: an arrow returning `function __require() { … }`, with an indented
+ * body and the closing `};` on a line of its own. Before 0.28.1 the body is one
+ * `return` line; since then it's wrapped in a `try`/`catch` that resets the
+ * record when the module throws.
+ */
 const ESBUILD_COMMONJS_HELPER =
-  /var __commonJS = \(cb, mod\) => function __require\(\) \{\n[^\n]*\n\};/g;
+  /var __commonJS = \(cb, mod\) => function __require\(\) \{\n(?:[ \t][^\n]*\n)+\};/g;
 
 /** Bun.build: a single-line arrow. */
 const BUN_COMMONJS_HELPER = /var __commonJS = \(cb, mod\) => \(\) => \([^\n]*\);/g;
@@ -636,13 +799,17 @@ export function routeCommonJsThroughModuleCache(code: string): string {
 }
 
 /**
- * A converted module's source map back to its original source, kept so build
- * errors can point at the original file instead of the converted CommonJS.
+ * A converted module's original source. Build errors use its source map to
+ * point at the original file instead of the converted CommonJS, and the
+ * namespace plugin uses its static imports to resolve them as imports.
  */
 interface ConversionRecord {
-  map: string;
   source: string;
+  loader: esbuild.Loader;
+  /** The source map from the converted module back to `source`. */
+  map: string | undefined;
   trace?: TraceMap;
+  staticImports?: Promise<ReadonlySet<string>>;
 }
 
 const conversionsByBuild = new WeakMap<
@@ -655,17 +822,18 @@ function recordConversion(
   path: string,
   convertedCode: string,
   source: string,
+  loader: esbuild.Loader,
 ): void {
-  const match = convertedCode.match(INLINE_SOURCE_MAP);
-  if (!match?.[2]) return;
+  const encodedMap = convertedCode.match(INLINE_SOURCE_MAP)?.[2];
   let conversions = conversionsByBuild.get(options);
   if (!conversions) {
     conversions = new Map();
     conversionsByBuild.set(options, conversions);
   }
   conversions.set(path, {
-    map: Buffer.from(match[2], 'base64').toString('utf8'),
     source,
+    loader,
+    map: encodedMap ? Buffer.from(encodedMap, 'base64').toString('utf8') : undefined,
   });
 }
 
@@ -688,7 +856,7 @@ export function remapLocation(
   baseDirectory: string,
 ): MessageLocation {
   const withoutNamespace = location.file.startsWith(`${MODULE_NAMESPACE}:`)
-    ? location.file.slice(MODULE_NAMESPACE.length + 1)
+    ? fromNamespacePath(location.file.slice(MODULE_NAMESPACE.length + 1))
     : location.file;
   const absolutePath = isAbsolute(withoutNamespace)
     ? withoutNamespace
@@ -696,7 +864,7 @@ export function remapLocation(
   const file = relative(baseDirectory, absolutePath);
 
   const record = conversionsByBuild.get(options)?.get(absolutePath);
-  if (!record) {
+  if (!record?.map) {
     return { ...location, file };
   }
 

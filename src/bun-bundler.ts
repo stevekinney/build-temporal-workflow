@@ -382,7 +382,7 @@ function createBunPlugins(
 ): import('bun').BunPlugin[] {
   return [
     ...wrapPluginsForModuleIsolation(plugins, isolationOptions),
-    createCommonJsFallbackPlugin({ ...isolationOptions, namespace: 'file' }),
+    createCommonJsFallbackPlugin(isolationOptions, 'file'),
   ].map((plugin) => plugin as unknown as import('bun').BunPlugin);
 }
 

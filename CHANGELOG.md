@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Packages whose `exports` map only has an `import` condition, such as `@temporal-contract/worker` and `@temporal-contract/contract` 8, resolve again with the esbuild backend. Converting a module to CommonJS turns its `import` statements into `require()` calls, which esbuild resolved with the `require` condition, so the build failed with `Could not resolve`. Imports in converted modules now resolve with the `import` condition, as they did in 0.4.0 and do with Webpack, and `require()` calls keep the `require` condition. A package with both conditions now resolves to its ES module build when it's imported. Bun.build's plugin API can't resolve with a different import kind yet, so with Bun.build these packages still fail to resolve. See "Module isolation" in the README.
+- `.mjs` and `.mts` modules work with the esbuild backend. esbuild treats a module whose path ends in `.mjs` or `.mts` as an ES module in every namespace, so the CommonJS such a module was converted to lost its `module` and `exports`: the build succeeded, but the module's exports were `undefined` at runtime. This hit packages that ship `.mjs` files, and `.mts` workflow files. Those modules now get a suffix in the `temporal-module` namespace, which plugins and build errors never see.
+- Bundles build with esbuild 0.28. Since 0.28.1, esbuild's `__commonJS` helper wraps the module factory in a `try`/`catch`, which the shim didn't recognize, so every build failed with `Could not find the bundler's __commonJS helper to route modules through the Worker module cache.` A module that throws while it loads still stays cached with its partial exports, as it does in the official Webpack bundle, rather than running again on the next `require` as esbuild 0.28.1 does.
+
+### Changed
+
+- The `esbuild` dependency is now `^0.28.0` (it was `^0.27.2`), and the lockfile resolves 0.28.2. esbuild 0.28.1 fixes GHSA-g7r4-m6w7-qqqr, an arbitrary file read through its development server on Windows.
+
 ## [0.5.0] - 2026-12-01
 
 ### Fixed
