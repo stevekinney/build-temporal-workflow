@@ -91,6 +91,8 @@ A workflow module containing `let counter = 0` whose workflow increments and ret
 
 Only files that need it are converted: TypeScript and JSX always, and JavaScript when it contains `import` or `export`. Plain CommonJS, including most of the Temporal SDK, loads natively. Build errors in a converted file point at its original line and column.
 
+Conversion turns a module's `import` statements into `require()` calls. With the esbuild backend they still resolve as imports, with the `import` export condition, as they do with Webpack: a package whose `exports` map only has an `import` condition resolves, and a package with both resolves to its ES module build. `require()` calls keep the `require` condition. Bun.build's plugin API can't resolve with a different import kind yet ([`build.resolve` isn't implemented](https://github.com/oven-sh/bun/issues/2771)), so with Bun.build these imports resolve with the `require` condition, and a package with only an `import` condition fails to resolve. Use the esbuild backend for such packages.
+
 With the esbuild backend, one import pattern can't be isolated: a relative path from an ordinary package into a package with `"type": "module"`, such as `../../other-package/src/state.ts` in a monorepo. esbuild would treat the converted file as an ES module, so the build fails with an error naming the file instead of silently sharing its state. Import it by its package name instead.
 
 ## Features
