@@ -498,3 +498,77 @@ describe('export conditions of converted imports', () => {
     ]);
   });
 });
+
+describe('default imports in an ES module scope', () => {
+  // In a `"type": "module"` package, or an `.mjs`/`.mts` file, esbuild
+  // converts a default import with Node's interop, which makes `default` the
+  // whole `module.exports`. That is right for real CommonJS, but a converted ES
+  // module's `default` is its default export. The fixture is generated under
+  // the ignored `.tmp` directory because it needs a `node_modules` folder.
+  let root: string;
+
+  beforeAll(() => {
+    const tmp = resolve(import.meta.dir, '../.tmp');
+    mkdirSync(tmp, { recursive: true });
+    root = mkdtempSync(join(tmp, 'default-imports-'));
+    const files: Record<string, string> = {
+      'package.json': JSON.stringify({ name: 'default-imports-fixture', private: true }),
+      // CommonJS compiled from ES modules, like Babel or tsc output. Node's
+      // interop gives an ES module importer the whole `module.exports`.
+      'node_modules/compiled-cjs/package.json': JSON.stringify({
+        name: 'compiled-cjs',
+        main: 'index.js',
+      }),
+      'node_modules/compiled-cjs/index.js':
+        'Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = function compiledDefault() {\n  return "compiled default";\n};\n',
+      'esm/package.json': JSON.stringify({ type: 'module' }),
+      'esm/greet.ts':
+        "export default function greet(): string {\n  return 'default';\n}\n\nexport function named(): string {\n  return 'named';\n}\n",
+      'esm/reexport.ts': "export { default } from './greet';\n",
+      'esm/workflows.ts':
+        "import greet, { named } from './greet';\nimport * as greetings from './greet';\nimport reexported from './reexport';\nimport compiled from 'compiled-cjs';\n\nexport async function defaultImportWorkflow(): Promise<string[]> {\n  return [\n    greet(),\n    named(),\n    greetings.default(),\n    reexported(),\n    typeof compiled === 'object' ? 'module.exports' : typeof compiled,\n  ];\n}\n",
+      'esm/workflows.mts':
+        "import greet from './greet';\n\nexport async function mtsDefaultImportWorkflow(): Promise<string> {\n  return greet();\n}\n",
+    };
+    for (const [path, contents] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), contents);
+    }
+  });
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function runWorkflow(file: string, workflow: string): Promise<unknown[]> {
+    const bundle = await bundleWorkflowCode({
+      workflowsPath: join(root, file),
+      bundler: 'esbuild',
+    });
+    const context = createReusableContext();
+    new Script(bundle.code).runInContext(context);
+
+    const results: unknown[] = [];
+    for (let activation = 0; activation < 2; activation++) {
+      context.__TEMPORAL_ACTIVATOR__ = { moduleCache: new Map() };
+      results.push(await context.__TEMPORAL__!.importWorkflows()[workflow]!());
+      context.__TEMPORAL_ACTIVATOR__ = undefined;
+    }
+    return results;
+  }
+
+  it('get the default export of converted ES modules, and Node interop for CommonJS', async () => {
+    const expected = ['default', 'named', 'default', 'default', 'module.exports'];
+    expect(await runWorkflow('esm/workflows.ts', 'defaultImportWorkflow')).toEqual([
+      expected,
+      expected,
+    ]);
+  });
+
+  it('get the default export from .mts files', async () => {
+    expect(await runWorkflow('esm/workflows.mts', 'mtsDefaultImportWorkflow')).toEqual([
+      'default',
+      'default',
+    ]);
+  });
+});

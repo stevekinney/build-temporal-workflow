@@ -243,10 +243,93 @@ async function convertToCommonJs(
   return result.code;
 }
 
+/**
+ * The interop esbuild writes for an import in a module that Node treats as an
+ * ES module (in a `"type": "module"` package, or an `.mjs` or `.mts` file):
+ * `__toESM(require("specifier"), 1)`. The `1` is Node's rule for importing
+ * CommonJS: `default` is the whole `module.exports`, even when the module sets
+ * `__esModule`.
+ */
+const NODE_INTEROP_IMPORT = /__toESM\(require\(("(?:[^"\\]|\\.)*")\), 1\)/g;
+
+/**
+ * Whether `specifier`, imported from the module at `args.path`, resolves to an
+ * ES module that isolation converts to CommonJS. False for real CommonJS,
+ * external modules, and anything that isn't a JavaScript or TypeScript file.
+ */
+async function resolvesToConvertedEsModule(
+  specifier: string,
+  args: esbuild.OnLoadArgs,
+  resolveDir: string,
+  build: Pick<esbuild.PluginBuild, 'resolve'>,
+): Promise<boolean> {
+  let resolved: esbuild.ResolveResult;
+  try {
+    resolved = await build.resolve(specifier, {
+      kind: 'import-statement',
+      importer: args.path,
+      namespace: 'file',
+      resolveDir,
+    });
+  } catch {
+    // Bun.build's plugin API doesn't implement `build.resolve` yet.
+    return false;
+  }
+  if (resolved.errors.length > 0 || resolved.external) return false;
+  // The namespace only holds modules that esbuild would force into ES module
+  // semantics, and all of them are converted.
+  if (resolved.namespace === MODULE_NAMESPACE) return true;
+  if (resolved.namespace !== 'file' || !SOURCE_FILE_PATTERN.test(resolved.path)) {
+    return false;
+  }
+  return fileNeedsConversion(resolved.path, loaderForPath(resolved.path) ?? 'js');
+}
+
+/**
+ * Give imports of converted ES modules the default export again.
+ *
+ * Converting a module rewrites its imports as `require()` calls before they are
+ * resolved. In a module Node treats as an ES module, esbuild converts each one
+ * with Node's interop (see `NODE_INTEROP_IMPORT`), so a default import of
+ * another converted ES module got its whole `module.exports` instead of its
+ * default export. Those imports now use esbuild's usual interop, which honors
+ * `__esModule`; imports of real CommonJS keep Node's rule. The flag goes from
+ * `1` to `0` rather than being removed, so columns in the inline source map
+ * still line up.
+ */
+async function useDefaultExportsOfConvertedImports(
+  contents: string,
+  args: esbuild.OnLoadArgs,
+  resolveDir: string,
+  build: Pick<esbuild.PluginBuild, 'resolve'> | undefined,
+): Promise<string> {
+  if (!build) return contents;
+  const literals = new Set(
+    Array.from(contents.matchAll(NODE_INTEROP_IMPORT), (match) => match[1] ?? ''),
+  );
+  if (literals.size === 0) return contents;
+
+  const converted = new Set<string>();
+  await Promise.all(
+    Array.from(literals, async (literal) => {
+      const specifier = JSON.parse(literal) as string;
+      if (await resolvesToConvertedEsModule(specifier, args, resolveDir, build)) {
+        converted.add(literal);
+      }
+    }),
+  );
+  if (converted.size === 0) return contents;
+
+  return contents.replace(NODE_INTEROP_IMPORT, (match, literal: string) =>
+    converted.has(literal) ? `__toESM(require(${literal}), 0)` : match,
+  );
+}
+
 async function toCommonJsLoadResult(
   result: esbuild.OnLoadResult,
   args: esbuild.OnLoadArgs,
   options: ModuleIsolationOptions,
+  build?: Pick<esbuild.PluginBuild, 'resolve'>,
 ): Promise<esbuild.OnLoadResult> {
   // Modules in our namespace have no implicit resolve directory.
   const withResolveDir =
@@ -284,7 +367,12 @@ async function toCommonJsLoadResult(
     return { errors: [forcedEsModuleError(args.path)] };
   }
 
-  const contents = await convertToCommonJs(source, loader, args, options);
+  const contents = await useDefaultExportsOfConvertedImports(
+    await convertToCommonJs(source, loader, args, options),
+    args,
+    withResolveDir.resolveDir ?? dirname(args.path),
+    build,
+  );
   recordConversion(options, args.path, contents, source, loader);
   return { ...withResolveDir, contents, loader: 'js' };
 }
@@ -564,7 +652,9 @@ export function wrapPluginsForModuleIsolation(
               target.onLoad(filterOptions, async (namespacedArgs) => {
                 const args = withSourcePath(namespacedArgs);
                 const result = await callback(args);
-                return result ? toCommonJsLoadResult(result, args, options) : result;
+                return result
+                  ? toCommonJsLoadResult(result, args, options, target)
+                  : result;
               });
           }
           if (property === 'onResolve') {
@@ -652,6 +742,7 @@ export function createCommonJsFallbackPlugin(
           { contents, loader, resolveDir: dirname(args.path) },
           args,
           options,
+          build,
         );
       });
     },
